@@ -2,18 +2,25 @@ package com.hotel.backend.controllers;
 
 import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.ApiResponse;
+import com.hotel.backend.dto.RoomAvailabilityDto;
+import com.hotel.backend.dto.RoomCalendarDto;
 import com.hotel.backend.dto.StaffRequest;
 import com.hotel.backend.models.Booking;
+import com.hotel.backend.models.BookingSaga;
 import com.hotel.backend.models.Role;
 import com.hotel.backend.models.Room;
 import com.hotel.backend.models.Transaction;
 import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.BookingRepository;
+import com.hotel.backend.repositories.BookingSagaRepository;
 import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.repositories.TransactionRepository;
 import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.services.RealtimeNotificationService;
+import com.hotel.backend.services.RoomAvailabilityService;
+import com.hotel.backend.services.saga.BookingSagaOrchestrator;
+import com.hotel.backend.services.saga.InventoryLockService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
@@ -30,7 +37,6 @@ import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
-import java.time.temporal.ChronoUnit;
 import java.util.Comparator;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -47,21 +53,40 @@ import java.util.stream.Collectors;
 public class PublicApiController {
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
-    private static final Map<String, Double> ADDON_FIXED_PRICES = Map.of(
-            "Buffet Ăn Sáng Hoàng Gia", 450_000.0,
-            "Đưa Đón Sân Bay", 450_000.0,
-            "Đưa Đón Sân Bay Khứ Hồi", 450_000.0,
-            "Lotus Spa", 600_000.0,
-            "Lotus Spa VIP", 450_000.0
-    );
 
     private final RoomRepository roomRepository;
     private final BookingRepository bookingRepository;
+    private final BookingSagaRepository bookingSagaRepository;
     private final TransactionRepository transactionRepository;
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
     private final PasswordEncoder passwordEncoder;
     private final RealtimeNotificationService realtimeNotificationService;
+    private final RoomAvailabilityService roomAvailabilityService;
+    private final BookingSagaOrchestrator bookingSagaOrchestrator;
+    private final InventoryLockService inventoryLockService;
+
+    private LocalDate parseRequiredLocalDate(String raw, String fieldName) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException("Tham số ngày " + fieldName + " không được để trống (YYYY-MM-DD).");
+        }
+        try {
+            return LocalDate.parse(raw.trim());
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException("Định dạng ngày " + fieldName + " không hợp lệ (YYYY-MM-DD).");
+        }
+    }
+
+    private LocalDate parseOptionalLocalDate(String raw, String fieldName) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(raw.trim());
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException("Định dạng ngày " + fieldName + " không hợp lệ (YYYY-MM-DD).");
+        }
+    }
 
     private void broadcastRoomUpdated(Room room) {
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -70,6 +95,15 @@ public class PublicApiController {
         payload.put("status", room.getStatus());
         payload.put("currentGuest", room.getCurrentGuest());
         realtimeNotificationService.broadcast("ROOM_UPDATED", payload);
+    }
+
+    private void broadcastStaffUpdated(User user) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", user.getId());
+        payload.put("name", user.getName() != null ? user.getName() : user.getUsername());
+        payload.put("roleId", user.getRoleId());
+        payload.put("status", user.getStatus());
+        realtimeNotificationService.broadcast("STAFF_UPDATED", payload);
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_RECEPTIONIST', 'ROLE_CASHIER', 'manage_bookings', 'manage_finances', 'room_checkin_checkout')")
@@ -147,6 +181,29 @@ public class PublicApiController {
         return ResponseEntity.ok(ApiResponse.ok(roomRepository.findAll()));
     }
 
+    @GetMapping("/rooms/availability")
+    public ResponseEntity<ApiResponse<List<RoomAvailabilityDto>>> searchRoomAvailability(
+            @RequestParam String checkIn,
+            @RequestParam String checkOut,
+            @RequestParam(defaultValue = "ALL") String type,
+            @RequestParam(required = false) Integer guests) {
+        LocalDate checkInDate = parseRequiredLocalDate(checkIn, "checkIn");
+        LocalDate checkOutDate = parseRequiredLocalDate(checkOut, "checkOut");
+        return ResponseEntity.ok(ApiResponse.ok(
+                roomAvailabilityService.searchAvailability(checkInDate, checkOutDate, type, guests)));
+    }
+
+    @GetMapping("/rooms/{id}/calendar")
+    public ResponseEntity<ApiResponse<RoomCalendarDto>> getRoomCalendar(
+            @PathVariable String id,
+            @RequestParam(required = false) String from,
+            @RequestParam(required = false) String to) {
+        LocalDate fromDate = parseOptionalLocalDate(from, "from");
+        LocalDate toDate = parseOptionalLocalDate(to, "to");
+        return ResponseEntity.ok(ApiResponse.ok(
+                roomAvailabilityService.getRoomCalendar(id, fromDate, toDate)));
+    }
+
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'manage_rooms', 'room_cleaning', 'room_checkin_checkout')")
     @PostMapping("/rooms")
     public ResponseEntity<ApiResponse<Room>> createOrUpdateRoom(
@@ -183,6 +240,7 @@ public class PublicApiController {
     @DeleteMapping("/rooms/{id}")
     public ResponseEntity<ApiResponse<Void>> deleteRoom(@PathVariable String id) {
         roomRepository.deleteById(id);
+        realtimeNotificationService.broadcast("ROOM_DELETED", Map.of("id", id));
         return ResponseEntity.ok(ApiResponse.ok("Đã xóa phòng thành công", null));
     }
 
@@ -208,101 +266,28 @@ public class PublicApiController {
     @PostMapping("/bookings")
     public ResponseEntity<ApiResponse<Booking>> createBooking(
             @Valid @RequestBody Booking booking,
+            @RequestHeader(value = "X-Idempotency-Key", required = false) String idempotencyKey,
+            @RequestParam(value = "simulatePaymentFailure", defaultValue = "false") boolean simulatePaymentFailure,
             @AuthenticationPrincipal UserPrincipal currentUser) {
-
-        Room room = roomRepository.findById(booking.getRoomId())
-                .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy phòng với mã: " + booking.getRoomId()));
-
         boolean isStaff = isStaffBookingHandler(currentUser);
-        if (!isStaff && !"Trống".equals(room.getStatus())) {
-            throw new IllegalArgumentException("Phòng này hiện không còn trống để đặt.");
-        }
+        boolean effectiveSimulateFailure = simulatePaymentFailure
+                && hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN");
+        Booking saved = bookingSagaOrchestrator.createBookingWithSaga(
+                booking, currentUser, isStaff, idempotencyKey, effectiveSimulateFailure);
+        String message = "Đang giữ chỗ".equals(saved.getStatus())
+                ? "Đã giữ chỗ phòng tạm thời trong 10 phút, vui lòng hoàn tất thanh toán VietQR"
+                : "Đặt phòng thành công";
+        return ResponseEntity.ok(ApiResponse.ok(message, saved));
+    }
 
-        long nights;
-        try {
-            LocalDate checkInDate = LocalDate.parse(booking.getCheckIn());
-            LocalDate checkOutDate = LocalDate.parse(booking.getCheckOut());
-            if (checkOutDate.isBefore(checkInDate)) {
-                throw new IllegalArgumentException("Ngày trả phòng phải sau ngày nhận phòng.");
-            }
-            nights = Math.max(1L, ChronoUnit.DAYS.between(checkInDate, checkOutDate));
-        } catch (DateTimeParseException ex) {
-            throw new IllegalArgumentException("Định dạng ngày nhận/trả phòng không hợp lệ (YYYY-MM-DD).");
-        }
-
-        double addonTotal = 0.0;
-        if (booking.getAddons() != null) {
-            for (String addon : booking.getAddons()) {
-                if ("Buffet Sáng Michelin".equals(addon)) {
-                    addonTotal += 200_000.0 * nights;
-                } else {
-                    addonTotal += ADDON_FIXED_PRICES.getOrDefault(addon, 0.0);
-                }
-            }
-        }
-
-        double minibar = (isStaff && booking.getMinibar() != null) ? Math.max(0.0, booking.getMinibar()) : 0.0;
-        double serverTotalAmount = (room.getPrice() * nights) + addonTotal + minibar;
-        double requestedDeposit = booking.getDepositAmount() != null ? booking.getDepositAmount() : 0.0;
-        double clampedDeposit = Math.min(Math.max(0.0, requestedDeposit), serverTotalAmount);
-
-        if (booking.getId() == null || booking.getId().isBlank() || bookingRepository.existsById(booking.getId())) {
-            booking.setId(generateUniqueId("BK-", bookingRepository::existsById));
-        }
-
-        if (!isStaff) {
-            booking.setUserId(currentUser.getId());
-            booking.setUsername(currentUser.getUsername());
-            booking.setStatus("Chờ check-in");
-            booking.setPaidAmount(0.0);
-            booking.setRemainingAmount(serverTotalAmount);
-        } else {
-            double requestedPaid = booking.getPaidAmount() != null ? booking.getPaidAmount() : 0.0;
-            double clampedPaid = Math.min(Math.max(0.0, requestedPaid), serverTotalAmount);
-            booking.setPaidAmount(clampedPaid);
-            booking.setRemainingAmount(Math.max(0.0, serverTotalAmount - clampedPaid));
-            if (booking.getStatus() == null || booking.getStatus().isBlank()) {
-                booking.setStatus("Chờ check-in");
-            }
-        }
-
-        booking.setRoomName(room.getName());
-        booking.setNights((int) nights);
-        booking.setMinibar(minibar);
-        booking.setTotalAmount(serverTotalAmount);
-        booking.setDepositAmount(clampedDeposit);
-        if (booking.getCreatedAtInstant() == null) {
-            booking.setCreatedAtInstant(Instant.now());
-        }
-
-        Booking saved = bookingRepository.save(booking);
-
-        if ("Đã check-in".equals(saved.getStatus())) {
-            room.setStatus("Đang thuê");
-            room.setCurrentGuest(saved.getCustomerName());
-            room.setUpdatedAt(Instant.now());
-            roomRepository.save(room);
-        } else if ("Chờ check-in".equals(saved.getStatus())) {
-            room.setStatus("Đã đặt");
-            room.setCurrentGuest(saved.getCustomerName());
-            room.setUpdatedAt(Instant.now());
-            roomRepository.save(room);
-        }
-
-        Map<String, Object> bookingPayload = new LinkedHashMap<>();
-        bookingPayload.put("id", saved.getId());
-        bookingPayload.put("roomId", saved.getRoomId());
-        bookingPayload.put("roomName", saved.getRoomName());
-        bookingPayload.put("customerName", saved.getCustomerName());
-        bookingPayload.put("phone", saved.getPhone());
-        bookingPayload.put("totalAmount", saved.getTotalAmount());
-        bookingPayload.put("depositAmount", saved.getDepositAmount());
-        bookingPayload.put("depositMethod", saved.getDepositMethod());
-        bookingPayload.put("status", saved.getStatus());
-        bookingPayload.put("createdAt", saved.getCreatedAt());
-        realtimeNotificationService.broadcast("BOOKING_CREATED", bookingPayload);
-
-        return ResponseEntity.ok(ApiResponse.ok("Đặt phòng thành công", saved));
+    @PreAuthorize("isAuthenticated()")
+    @PostMapping("/bookings/{id}/confirm-payment")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> confirmBookingPayment(
+            @PathVariable String id,
+            @RequestBody(required = false) Transaction txInput,
+            @AuthenticationPrincipal UserPrincipal currentUser) {
+        Map<String, Object> result = bookingSagaOrchestrator.confirmCustomerQrPaymentSaga(id, txInput, currentUser);
+        return ResponseEntity.ok(ApiResponse.ok("Đã ghi nhận thanh toán VietQR và chốt giữ phòng thành công", result));
     }
 
     @PreAuthorize("isAuthenticated()")
@@ -326,6 +311,9 @@ public class PublicApiController {
                 if (!"Đã hủy".equals(status)) {
                     throw new AccessDeniedException("Khách hàng chỉ có thể tự hủy đơn đặt phòng của mình.");
                 }
+                if (!"Đang giữ chỗ".equals(booking.getStatus()) && !"Chờ check-in".equals(booking.getStatus())) {
+                    throw new AccessDeniedException("Chỉ có thể hủy đơn khi đang giữ chỗ hoặc chờ check-in.");
+                }
             } else {
                 if ("Đã hủy".equals(status) && !hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "cancel_booking", "manage_bookings")) {
                     throw new AccessDeniedException("Bạn không có quyền hủy đơn đặt phòng.");
@@ -336,67 +324,36 @@ public class PublicApiController {
                 }
             }
 
-            booking.setStatus(status);
-            double total = booking.getTotalAmount() != null ? booking.getTotalAmount() : 0.0;
-            if (isStaff) {
-                if ("Đã hoàn thành".equals(status)) {
-                    booking.setPaidAmount(total);
-                    booking.setRemainingAmount(0.0);
-                } else {
-                    if (paidAmount != null) {
-                        double clampedPaid = Math.min(Math.max(0.0, paidAmount), total);
-                        booking.setPaidAmount(clampedPaid);
-                        booking.setRemainingAmount(Math.max(0.0, total - clampedPaid));
-                    } else if (remainingAmount != null) {
-                        booking.setRemainingAmount(Math.max(0.0, Math.min(remainingAmount, total)));
-                    }
-                }
-            }
-            bookingRepository.save(booking);
-
-            if ("Đã hủy".equals(status)) {
-                List<Transaction> linkedTxs = transactionRepository.findByBookingId(booking.getId());
-                for (Transaction linkedTx : linkedTxs) {
-                    if ("Chờ xác nhận".equals(linkedTx.getStatus())) {
-                        linkedTx.setStatus("Đã hủy");
-                        transactionRepository.save(linkedTx);
-                    }
-                }
-            }
-
-            if (booking.getRoomId() != null) {
-                roomRepository.findById(booking.getRoomId()).ifPresent(room -> {
-                    if ("Đã check-in".equals(status)) {
-                        room.setStatus("Đang thuê");
-                        room.setCurrentGuest(booking.getCustomerName());
-                    } else if ("Đã hoàn thành".equals(status)) {
-                        room.setStatus("Đang dọn");
-                        room.setCurrentGuest(null);
-                    } else if ("Đã hủy".equals(status) && "Đã đặt".equals(room.getStatus())) {
-                        room.setStatus("Trống");
-                        room.setCurrentGuest(null);
-                    }
-                    room.setUpdatedAt(Instant.now());
-                    roomRepository.save(room);
-                });
-            }
-
-            Map<String, Object> updatePayload = new LinkedHashMap<>();
-            updatePayload.put("id", booking.getId());
-            updatePayload.put("roomId", booking.getRoomId());
-            updatePayload.put("customerName", booking.getCustomerName());
-            updatePayload.put("status", booking.getStatus());
-            realtimeNotificationService.broadcast("BOOKING_UPDATED", updatePayload);
-
-            return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái thành công", booking));
+            Booking updated = bookingSagaOrchestrator.transitionBookingStatus(
+                    id, status, paidAmount, remainingAmount, isStaff);
+            return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái thành công", updated));
         }).orElse(ResponseEntity.notFound().build());
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'cancel_booking', 'manage_bookings')")
     @DeleteMapping("/bookings/{id}")
     public ResponseEntity<ApiResponse<Void>> deleteBooking(@PathVariable String id) {
+        String roomId = bookingRepository.findById(id)
+                .map(Booking::getRoomId)
+                .orElse(null);
         bookingRepository.deleteById(id);
+        inventoryLockService.releaseRoomNights(id);
+        if (roomId != null) {
+            roomAvailabilityService.recomputeTodayRoomStatus(roomId);
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", id);
+        if (roomId != null) {
+            payload.put("roomId", roomId);
+        }
+        realtimeNotificationService.broadcast("BOOKING_DELETED", payload);
         return ResponseEntity.ok(ApiResponse.ok("Đã xóa đơn đặt phòng", null));
+    }
+
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'manage_bookings', 'config_permissions')")
+    @GetMapping("/sagas")
+    public ResponseEntity<ApiResponse<List<BookingSaga>>> getBookingSagas() {
+        return ResponseEntity.ok(ApiResponse.ok(bookingSagaRepository.findTop100ByOrderByCreatedAtDesc()));
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_CASHIER', 'manage_finances', 'view_revenue')")
@@ -438,7 +395,7 @@ public class PublicApiController {
 
             if (tx.getBookingId() != null && !tx.getBookingId().isBlank()) {
                 bookingRepository.findById(tx.getBookingId()).ifPresent(booking -> {
-                    if (!"Đã hủy".equals(booking.getStatus())) {
+                    if (!"Đã hủy".equals(booking.getStatus()) && !"Hết hạn giữ chỗ".equals(booking.getStatus())) {
                         double total = booking.getTotalAmount() != null ? booking.getTotalAmount() : 0.0;
                         double currentPaid = booking.getPaidAmount() != null ? booking.getPaidAmount() : 0.0;
                         double txAmt = tx.getAmount() != null ? tx.getAmount() : 0.0;
@@ -483,6 +440,15 @@ public class PublicApiController {
                     .orElse(null);
             if (!isBookingOwnedBy(linkedBooking, currentUser, userCccd)) {
                 throw new AccessDeniedException("Bạn không có quyền ghi nhận giao dịch cho đơn của khách hàng khác.");
+            }
+            if ("Đã hủy".equals(linkedBooking.getStatus()) || "Hết hạn giữ chỗ".equals(linkedBooking.getStatus())) {
+                throw new IllegalArgumentException("Đơn đặt phòng đã bị hủy hoặc hết hạn giữ chỗ, không thể tạo giao dịch thanh toán.");
+            }
+            if ("Đang giữ chỗ".equals(linkedBooking.getStatus())) {
+                Map<String, Object> confirmResult = bookingSagaOrchestrator.confirmCustomerQrPaymentSaga(
+                        linkedBooking.getId(), tx, currentUser);
+                Transaction confirmedTx = (Transaction) confirmResult.get("transaction");
+                return ResponseEntity.ok(ApiResponse.ok("Tạo giao dịch thu chi thành công", confirmedTx));
             }
             // Self-reported online VietQR transfers must be verified by staff before counting as completed
             tx.setMethod("VietQR");
@@ -568,6 +534,10 @@ public class PublicApiController {
         }
         role.setId(canonicalId);
         Role saved = roleRepository.save(role);
+        Map<String, Object> rolePayload = new LinkedHashMap<>();
+        rolePayload.put("id", saved.getId());
+        rolePayload.put("name", saved.getName() != null ? saved.getName() : saved.getId());
+        realtimeNotificationService.broadcast("ROLES_UPDATED", rolePayload);
         return ResponseEntity.ok(ApiResponse.ok("Cập nhật vai trò phân quyền thành công", saved));
     }
 
@@ -656,6 +626,7 @@ public class PublicApiController {
                 }
                 existing.setUpdatedAt(Instant.now());
                 User saved = userRepository.save(existing);
+                broadcastStaffUpdated(saved);
                 return ResponseEntity.ok(ApiResponse.ok("Cập nhật thông tin nhân sự thành công", saved));
             }
         }
@@ -708,6 +679,7 @@ public class PublicApiController {
                 .build();
 
         User saved = userRepository.save(newStaff);
+        broadcastStaffUpdated(saved);
         return ResponseEntity.ok(ApiResponse.ok("Lưu thông tin nhân sự thành công", saved));
     }
 
@@ -723,6 +695,7 @@ public class PublicApiController {
             user.setStatus(newActive ? "active" : "locked");
             user.setUpdatedAt(Instant.now());
             userRepository.save(user);
+            broadcastStaffUpdated(user);
             return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái nhân sự thành công", user));
         }).orElse(ResponseEntity.notFound().build());
     }
@@ -738,6 +711,7 @@ public class PublicApiController {
             throw new IllegalArgumentException("Không thể xóa tài khoản quản trị cấp cao SysAdmin.");
         }
         userRepository.deleteById(id);
+        realtimeNotificationService.broadcast("STAFF_DELETED", Map.of("id", id));
         return ResponseEntity.ok(ApiResponse.ok("Đã xóa nhân viên thành công", null));
     }
 }

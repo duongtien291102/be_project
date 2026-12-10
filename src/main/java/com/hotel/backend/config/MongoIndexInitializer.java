@@ -1,0 +1,147 @@
+package com.hotel.backend.config;
+
+import com.hotel.backend.models.Booking;
+import com.hotel.backend.models.RoomNightLock;
+import com.hotel.backend.repositories.RoomNightLockRepository;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.CommandLineRunner;
+import org.springframework.core.annotation.Order;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.index.Index;
+import org.springframework.data.mongodb.core.index.IndexOperations;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.stereotype.Component;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+
+@Slf4j
+@Component
+@Order(20)
+@RequiredArgsConstructor
+public class MongoIndexInitializer implements CommandLineRunner {
+
+    private static final long MAX_BACKFILL_NIGHTS = 3650L;
+
+    private final MongoTemplate mongoTemplate;
+    private final RoomNightLockRepository roomNightLockRepository;
+
+    @Override
+    public void run(String... args) {
+        ensureIndexes();
+        backfillActiveBookingLocks();
+    }
+
+    private void ensureIndexes() {
+        IndexOperations indexOps = mongoTemplate.indexOps(RoomNightLock.class);
+
+        indexOps.createIndex(new Index()
+                .on("roomId", Sort.Direction.ASC)
+                .on("stayDate", Sort.Direction.ASC)
+                .named("uniq_room_stay_date")
+                .unique());
+
+        indexOps.createIndex(new Index()
+                .on("bookingId", Sort.Direction.ASC)
+                .named("idx_room_night_locks_booking_id"));
+
+        indexOps.createIndex(new Index()
+                .on("expiresAt", Sort.Direction.ASC)
+                .named("idx_room_night_locks_expires_at"));
+
+        log.info("Ensured MongoDB indexes on room_night_locks (uniq_room_stay_date, bookingId, expiresAt).");
+    }
+
+    private void backfillActiveBookingLocks() {
+        Query activeQuery = Query.query(Criteria.where("status").in("Chờ check-in", "Đã check-in"));
+        List<Booking> activeBookings = mongoTemplate.find(activeQuery, Booking.class);
+
+        int backfilledBookings = 0;
+        int insertedLocks = 0;
+
+        for (Booking booking : activeBookings) {
+            if (booking.getId() == null || booking.getId().isBlank()
+                    || booking.getRoomId() == null || booking.getRoomId().isBlank()) {
+                continue;
+            }
+            if (roomNightLockRepository.existsByBookingId(booking.getId())) {
+                continue;
+            }
+
+            LocalDate checkIn = parseLocalDate(booking.getCheckIn());
+            LocalDate checkOut = parseLocalDate(booking.getCheckOut());
+            if (checkIn == null || checkOut == null || checkOut.isBefore(checkIn)) {
+                log.warn("Skipping backfill for booking {} due to invalid dates: checkIn='{}', checkOut='{}'",
+                        booking.getId(), booking.getCheckIn(), booking.getCheckOut());
+                continue;
+            }
+
+            // Preserve legacy same-day check-in/check-out bookings as a single occupied night.
+            LocalDate effectiveCheckOut = checkOut.isEqual(checkIn) ? checkIn.plusDays(1) : checkOut;
+            long nights = ChronoUnit.DAYS.between(checkIn, effectiveCheckOut);
+            if (nights <= 0 || nights > MAX_BACKFILL_NIGHTS) {
+                log.warn("Skipping backfill for booking {} due to out-of-range nights ({}): checkIn='{}', checkOut='{}'",
+                        booking.getId(), nights, booking.getCheckIn(), booking.getCheckOut());
+                continue;
+            }
+
+            int locksForBooking = 0;
+            for (LocalDate date = checkIn; date.isBefore(effectiveCheckOut); date = date.plusDays(1)) {
+                String stayDate = date.toString();
+                RoomNightLock lock = RoomNightLock.builder()
+                        .roomId(booking.getRoomId())
+                        .stayDate(stayDate)
+                        .bookingId(booking.getId())
+                        .sagaId(booking.getSagaId())
+                        .lockType("CONFIRMED")
+                        .expiresAt(null)
+                        .createdAt(Instant.now())
+                        .build();
+                try {
+                    roomNightLockRepository.save(lock);
+                    locksForBooking++;
+                    insertedLocks++;
+                } catch (DuplicateKeyException ex) {
+                    log.warn("Duplicate room-night lock skipped during backfill for booking {}, roomId={}, stayDate={}: {}",
+                            booking.getId(), booking.getRoomId(), stayDate, ex.getMessage());
+                }
+            }
+
+            if (locksForBooking > 0) {
+                backfilledBookings++;
+            }
+        }
+
+        log.info("Backfill completed for active bookings: scanned={}, backfilledBookings={}, insertedLocks={}",
+                activeBookings.size(), backfilledBookings, insertedLocks);
+    }
+
+    private LocalDate parseLocalDate(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(trimmed);
+        } catch (DateTimeParseException ex) {
+            if (trimmed.length() > 10 && (trimmed.charAt(10) == 'T' || trimmed.charAt(10) == ' ')) {
+                try {
+                    return LocalDate.parse(trimmed.substring(0, 10));
+                } catch (DateTimeParseException ignored) {
+                    return null;
+                }
+            }
+            return null;
+        }
+    }
+}

@@ -1,0 +1,149 @@
+package com.hotel.backend.services.saga;
+
+import com.hotel.backend.config.UserPrincipal;
+import com.hotel.backend.models.Booking;
+import com.hotel.backend.models.Transaction;
+import com.hotel.backend.repositories.TransactionRepository;
+import com.hotel.backend.services.RoomAvailabilityService;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.UUID;
+
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class PaymentSagaService {
+
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final DateTimeFormatter TX_DATE_FORMATTER = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
+
+    private final TransactionRepository transactionRepository;
+
+    public void initializePaymentStep(Booking booking, boolean simulateFailure) {
+        if (simulateFailure) {
+            throw new IllegalStateException("Mô phỏng lỗi cổng thanh toán để kiểm thử Saga Compensation");
+        }
+        if (booking != null && "Đang giữ chỗ".equals(booking.getStatus())) {
+            log.info("Booking {} is in VietQR hold state awaiting customer payment until {}",
+                    booking.getId(), booking.getHoldExpiresAt());
+        }
+    }
+
+    public Transaction confirmCustomerQrPayment(Booking booking, Transaction txInput, UserPrincipal currentUser) {
+        if (booking == null) {
+            throw new IllegalArgumentException("Không tìm thấy đơn đặt phòng liên kết.");
+        }
+        String status = booking.getStatus();
+        if ("Hết hạn giữ chỗ".equals(status)) {
+            throw new IllegalArgumentException("Đơn đặt phòng đã hết thời gian giữ chỗ VietQR. Vui lòng đặt lại phòng.");
+        }
+        if ("Đã hủy".equals(status)) {
+            throw new IllegalArgumentException("Đơn đặt phòng đã bị hủy, không thể xác nhận thanh toán.");
+        }
+        if (!"Đang giữ chỗ".equals(status)) {
+            throw new IllegalArgumentException(
+                    "Đơn đặt phòng không ở trạng thái đang giữ chỗ thanh toán (trạng thái hiện tại: " + status + ").");
+        }
+
+        Instant now = Instant.now();
+        if (booking.getHoldExpiresAt() != null && booking.getHoldExpiresAt().isBefore(now)) {
+            throw new IllegalArgumentException("Đã hết thời gian giữ chỗ thanh toán VietQR.");
+        }
+
+        double totalAmount = booking.getTotalAmount() != null ? booking.getTotalAmount() : 0.0;
+        double rawAmount;
+        if (txInput != null && txInput.getAmount() != null && txInput.getAmount() > 0) {
+            rawAmount = txInput.getAmount();
+        } else if (booking.getDepositAmount() != null && booking.getDepositAmount() > 0) {
+            rawAmount = booking.getDepositAmount();
+        } else {
+            rawAmount = totalAmount;
+        }
+        double clampedAmount = Math.min(Math.max(0.0, rawAmount), totalAmount);
+
+        String customerName = (txInput != null && txInput.getCustomerName() != null && !txInput.getCustomerName().isBlank())
+                ? txInput.getCustomerName().trim()
+                : booking.getCustomerName();
+        if (customerName == null || customerName.isBlank()) {
+            if (currentUser != null && currentUser.getFullName() != null && !currentUser.getFullName().isBlank()) {
+                customerName = currentUser.getFullName();
+            } else if (currentUser != null && currentUser.getUsername() != null) {
+                customerName = currentUser.getUsername();
+            } else {
+                customerName = "Khách hàng";
+            }
+        }
+
+        String txType = (txInput != null && txInput.getType() != null && !txInput.getType().isBlank())
+                ? txInput.getType().trim()
+                : "Đặt cọc giữ phòng VietQR";
+
+        ZonedDateTime nowZoned = now.atZone(RoomAvailabilityService.HOTEL_ZONE);
+        String txDate = (txInput != null && txInput.getDate() != null && !txInput.getDate().isBlank())
+                ? txInput.getDate().trim()
+                : nowZoned.format(TX_DATE_FORMATTER);
+        Integer txYear = (txInput != null && txInput.getYear() != null) ? txInput.getYear() : nowZoned.getYear();
+        Integer txMonth = (txInput != null && txInput.getMonth() != null) ? txInput.getMonth() : nowZoned.getMonthValue();
+
+        String txId = (txInput != null && txInput.getId() != null && !txInput.getId().isBlank()
+                && !transactionRepository.existsById(txInput.getId()))
+                ? txInput.getId().trim()
+                : generateUniqueTxId();
+
+        Transaction transaction = Transaction.builder()
+                .id(txId)
+                .bookingId(booking.getId())
+                .customerName(customerName)
+                .type(txType)
+                .method("VietQR")
+                .amount(clampedAmount)
+                .date(txDate)
+                .year(txYear)
+                .month(txMonth)
+                .staff("Cổng Online VietQR")
+                .status("Chờ xác nhận")
+                .createdAtInstant(now)
+                .build();
+
+        return transactionRepository.save(transaction);
+    }
+
+    public int compensateCancelPendingTransactions(String bookingId) {
+        if (bookingId == null || bookingId.isBlank()) {
+            return 0;
+        }
+        List<Transaction> linkedTxs = transactionRepository.findByBookingId(bookingId);
+        int cancelledCount = 0;
+        for (Transaction tx : linkedTxs) {
+            if ("Chờ xác nhận".equals(tx.getStatus()) || "Chờ thanh toán".equals(tx.getStatus())) {
+                tx.setStatus("Đã hủy");
+                transactionRepository.save(tx);
+                cancelledCount++;
+            }
+        }
+        return cancelledCount;
+    }
+
+    private String generateUniqueTxId() {
+        for (int attempt = 0; attempt < 10; attempt++) {
+            byte[] bytes = new byte[4];
+            SECURE_RANDOM.nextBytes(bytes);
+            StringBuilder sb = new StringBuilder("TX-");
+            for (byte b : bytes) {
+                sb.append(String.format("%02X", b));
+            }
+            String candidate = sb.toString();
+            if (!transactionRepository.existsById(candidate)) {
+                return candidate;
+            }
+        }
+        return "TX-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+    }
+}
