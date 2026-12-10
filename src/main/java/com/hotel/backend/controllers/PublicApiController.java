@@ -5,6 +5,7 @@ import com.hotel.backend.dto.ApiResponse;
 import com.hotel.backend.dto.RoomAvailabilityDto;
 import com.hotel.backend.dto.RoomCalendarDto;
 import com.hotel.backend.dto.StaffRequest;
+import com.hotel.backend.models.AuditLog;
 import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.BookingSaga;
 import com.hotel.backend.models.Role;
@@ -17,6 +18,7 @@ import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.repositories.TransactionRepository;
 import com.hotel.backend.repositories.UserRepository;
+import com.hotel.backend.services.AuditLogService;
 import com.hotel.backend.services.RealtimeNotificationService;
 import com.hotel.backend.services.RoomAvailabilityService;
 import com.hotel.backend.services.saga.BookingSagaOrchestrator;
@@ -65,6 +67,7 @@ public class PublicApiController {
     private final RoomAvailabilityService roomAvailabilityService;
     private final BookingSagaOrchestrator bookingSagaOrchestrator;
     private final InventoryLockService inventoryLockService;
+    private final AuditLogService auditLogService;
 
     private LocalDate parseRequiredLocalDate(String raw, String fieldName) {
         if (raw == null || raw.isBlank()) {
@@ -224,6 +227,12 @@ public class PublicApiController {
             existing.setUpdatedAt(Instant.now());
             Room saved = roomRepository.save(existing);
             broadcastRoomUpdated(saved);
+            auditLogService.log(
+                    "UPDATE_ROOM_STATUS",
+                    "ROOM",
+                    saved.getId(),
+                    "Cập nhật trạng thái phòng " + saved.getId() + " → " + saved.getStatus()
+            );
             return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái phòng thành công", saved));
         }
 
@@ -233,6 +242,14 @@ public class PublicApiController {
         room.setUpdatedAt(Instant.now());
         Room saved = roomRepository.save(room);
         broadcastRoomUpdated(saved);
+        boolean isNewRoom = existingOpt.isEmpty();
+        auditLogService.log(
+                isNewRoom ? "CREATE_ROOM" : "UPDATE_ROOM",
+                "ROOM",
+                saved.getId(),
+                (isNewRoom ? "Thêm phòng mới " : "Cập nhật thông tin phòng ")
+                        + saved.getId() + " (" + saved.getName() + ")"
+        );
         return ResponseEntity.ok(ApiResponse.ok("Lưu thông tin phòng thành công", saved));
     }
 
@@ -241,6 +258,7 @@ public class PublicApiController {
     public ResponseEntity<ApiResponse<Void>> deleteRoom(@PathVariable String id) {
         roomRepository.deleteById(id);
         realtimeNotificationService.broadcast("ROOM_DELETED", Map.of("id", id));
+        auditLogService.log("DELETE_ROOM", "ROOM", id, "Xóa phòng " + id);
         return ResponseEntity.ok(ApiResponse.ok("Đã xóa phòng thành công", null));
     }
 
@@ -326,6 +344,13 @@ public class PublicApiController {
 
             Booking updated = bookingSagaOrchestrator.transitionBookingStatus(
                     id, status, paidAmount, remainingAmount, isStaff);
+            auditLogService.log(
+                    "UPDATE_BOOKING_STATUS",
+                    "BOOKING",
+                    id,
+                    "Đổi trạng thái đơn " + id + " (Phòng " + booking.getRoomId() + "): "
+                            + booking.getStatus() + " → " + status
+            );
             return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái thành công", updated));
         }).orElse(ResponseEntity.notFound().build());
     }
@@ -347,6 +372,7 @@ public class PublicApiController {
             payload.put("roomId", roomId);
         }
         realtimeNotificationService.broadcast("BOOKING_DELETED", payload);
+        auditLogService.log("DELETE_BOOKING", "BOOKING", id, "Xóa đơn đặt phòng " + id + (roomId != null ? " (Phòng " + roomId + ")" : ""));
         return ResponseEntity.ok(ApiResponse.ok("Đã xóa đơn đặt phòng", null));
     }
 
@@ -354,6 +380,16 @@ public class PublicApiController {
     @GetMapping("/sagas")
     public ResponseEntity<ApiResponse<List<BookingSaga>>> getBookingSagas() {
         return ResponseEntity.ok(ApiResponse.ok(bookingSagaRepository.findTop100ByOrderByCreatedAtDesc()));
+    }
+
+    @PreAuthorize("hasRole('SYSADMIN')")
+    @GetMapping("/audit-logs")
+    public ResponseEntity<ApiResponse<List<AuditLog>>> getAuditLogs(
+            @RequestParam(required = false) String entityType,
+            @RequestParam(required = false) String action,
+            @RequestParam(required = false) String search,
+            @RequestParam(defaultValue = "200") int limit) {
+        return ResponseEntity.ok(ApiResponse.ok(auditLogService.findRecentLogs(entityType, action, search, limit)));
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_CASHIER', 'manage_finances', 'view_revenue')")
@@ -415,6 +451,14 @@ public class PublicApiController {
             confirmPayload.put("method", savedTx.getMethod());
             confirmPayload.put("status", savedTx.getStatus());
             realtimeNotificationService.broadcast("TRANSACTION_CONFIRMED", confirmPayload);
+            auditLogService.log(
+                    "APPROVE_TRANSACTION",
+                    "TRANSACTION",
+                    savedTx.getId(),
+                    "Duyệt giao dịch " + savedTx.getId()
+                            + (savedTx.getBookingId() != null ? " (Đơn " + savedTx.getBookingId() + ")" : "")
+                            + " · " + savedTx.getAmount() + " ₫"
+            );
 
             return ResponseEntity.ok(ApiResponse.ok("Đã xác nhận nhận tiền cọc thành công", savedTx));
         }).orElse(ResponseEntity.notFound().build());
@@ -477,6 +521,12 @@ public class PublicApiController {
         txPayload.put("type", saved.getType());
         txPayload.put("date", saved.getDate());
         realtimeNotificationService.broadcast("TRANSACTION_CREATED", txPayload);
+        auditLogService.log(
+                "CREATE_TRANSACTION",
+                "TRANSACTION",
+                saved.getId(),
+                "Tạo giao dịch " + saved.getType() + " · " + saved.getAmount() + " ₫ (" + saved.getMethod() + ")"
+        );
         return ResponseEntity.ok(ApiResponse.ok("Tạo giao dịch thu chi thành công", saved));
     }
 
@@ -538,6 +588,12 @@ public class PublicApiController {
         rolePayload.put("id", saved.getId());
         rolePayload.put("name", saved.getName() != null ? saved.getName() : saved.getId());
         realtimeNotificationService.broadcast("ROLES_UPDATED", rolePayload);
+        auditLogService.log(
+                "UPDATE_ROLE_PERMISSIONS",
+                "ROLE",
+                saved.getId(),
+                "Cập nhật quyền hạn cho vai trò " + (saved.getName() != null ? saved.getName() : saved.getId())
+        );
         return ResponseEntity.ok(ApiResponse.ok("Cập nhật vai trò phân quyền thành công", saved));
     }
 
@@ -627,6 +683,12 @@ public class PublicApiController {
                 existing.setUpdatedAt(Instant.now());
                 User saved = userRepository.save(existing);
                 broadcastStaffUpdated(saved);
+                auditLogService.log(
+                        "UPDATE_STAFF",
+                        "STAFF",
+                        saved.getId(),
+                        "Cập nhật nhân sự " + saved.getUsername() + " (Vai trò: " + saved.getRoleName() + ")"
+                );
                 return ResponseEntity.ok(ApiResponse.ok("Cập nhật thông tin nhân sự thành công", saved));
             }
         }
@@ -680,6 +742,12 @@ public class PublicApiController {
 
         User saved = userRepository.save(newStaff);
         broadcastStaffUpdated(saved);
+        auditLogService.log(
+                "CREATE_STAFF",
+                "STAFF",
+                saved.getId(),
+                "Thêm nhân sự mới " + saved.getUsername() + " (Vai trò: " + saved.getRoleName() + ")"
+        );
         return ResponseEntity.ok(ApiResponse.ok("Lưu thông tin nhân sự thành công", saved));
     }
 
@@ -696,6 +764,12 @@ public class PublicApiController {
             user.setUpdatedAt(Instant.now());
             userRepository.save(user);
             broadcastStaffUpdated(user);
+            auditLogService.log(
+                    "TOGGLE_STAFF_STATUS",
+                    "STAFF",
+                    user.getId(),
+                    (newActive ? "Mở khóa tài khoản nhân sự " : "Tạm khóa tài khoản nhân sự ") + user.getUsername()
+            );
             return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái nhân sự thành công", user));
         }).orElse(ResponseEntity.notFound().build());
     }
@@ -712,6 +786,12 @@ public class PublicApiController {
         }
         userRepository.deleteById(id);
         realtimeNotificationService.broadcast("STAFF_DELETED", Map.of("id", id));
+        auditLogService.log(
+                "DELETE_STAFF",
+                "STAFF",
+                id,
+                "Xóa nhân sự " + (target.getUsername() != null ? target.getUsername() : id)
+        );
         return ResponseEntity.ok(ApiResponse.ok("Đã xóa nhân viên thành công", null));
     }
 }

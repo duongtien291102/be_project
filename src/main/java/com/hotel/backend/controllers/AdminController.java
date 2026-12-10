@@ -6,6 +6,7 @@ import com.hotel.backend.dto.UpdateRolePermissionsRequest;
 import com.hotel.backend.dto.UserSummaryDto;
 import com.hotel.backend.models.Role;
 import com.hotel.backend.services.AdminService;
+import com.hotel.backend.services.AuditLogService;
 import com.hotel.backend.services.RealtimeNotificationService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -24,6 +25,7 @@ public class AdminController {
 
     private final AdminService adminService;
     private final RealtimeNotificationService realtimeNotificationService;
+    private final AuditLogService auditLogService;
 
     /**
      * Trao quyền / gán vai trò cho người dùng
@@ -39,6 +41,12 @@ public class AdminController {
         payload.put("id", updated.getId() != null ? updated.getId() : userId);
         payload.put("name", updated.getFullName() != null ? updated.getFullName() : updated.getUsername());
         realtimeNotificationService.broadcast("STAFF_UPDATED", payload);
+        auditLogService.log(
+                "GRANT_USER_ROLE",
+                "STAFF",
+                userId,
+                "Cấp vai trò " + request.getRoles() + " cho tài khoản " + (updated.getUsername() != null ? updated.getUsername() : userId)
+        );
         return ResponseEntity.ok(ApiResponse.ok("SysAdmin đã trao quyền / cập nhật vai trò thành công cho người dùng", updated));
     }
 
@@ -56,6 +64,12 @@ public class AdminController {
         payload.put("id", updated.getId() != null ? updated.getId() : roleId);
         payload.put("name", updated.getName() != null ? updated.getName() : roleId);
         realtimeNotificationService.broadcast("ROLES_UPDATED", payload);
+        auditLogService.log(
+                "UPDATE_ROLE_PERMISSIONS",
+                "ROLE",
+                roleId,
+                "Cập nhật ma trận quyền hạn cho vai trò " + roleId
+        );
         return ResponseEntity.ok(ApiResponse.ok("SysAdmin đã cập nhật quyền hạn cho vai trò: " + roleId, updated));
     }
 
@@ -88,6 +102,12 @@ public class AdminController {
         payload.put("id", updated.getId() != null ? updated.getId() : userId);
         payload.put("name", updated.getFullName() != null ? updated.getFullName() : updated.getUsername());
         realtimeNotificationService.broadcast("STAFF_UPDATED", payload);
+        auditLogService.log(
+                "TOGGLE_STAFF_STATUS",
+                "STAFF",
+                userId,
+                "Đổi trạng thái hoạt động tài khoản " + (updated.getUsername() != null ? updated.getUsername() : userId)
+        );
         return ResponseEntity.ok(ApiResponse.ok("Đã cập nhật trạng thái hoạt động của tài khoản", updated));
     }
 }
