@@ -73,7 +73,14 @@ public class Booking {
     @PositiveOrZero(message = "Số tiền còn lại không được âm")
     private Double remainingAmount;
 
-    private String status; // "Chờ check-in", "Đã check-in", "Đã hoàn thành", "Đã hủy"
+    private String status; // "Đang giữ chỗ", "Chờ check-in", "Đã check-in", "Đã hoàn thành", "Đã hủy", "Hết hạn giữ chỗ"
     private String createdAt;
     private Instant createdAtInstant;
+
+    private String sagaId;
+    private String idempotencyKey;
+    private Instant holdExpiresAt;
+    private String cancelReason;
+    private Instant cancelledAt;
+    private Integer guestCount;
 }

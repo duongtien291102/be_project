@@ -1,6 +1,8 @@
 package com.hotel.backend.config;
 
 import com.hotel.backend.dto.ApiResponse;
+import com.hotel.backend.dto.BookingConflictPayload;
+import com.hotel.backend.exception.BookingConflictException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -27,6 +29,12 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleAccessDenied(AccessDeniedException ex) {
         return ResponseEntity.status(HttpStatus.FORBIDDEN)
                 .body(ApiResponse.error("Từ chối truy cập: Bạn không có đủ thẩm quyền (Yêu cầu quyền SysAdmin/Admin)."));
+    }
+
+    @ExceptionHandler(BookingConflictException.class)
+    public ResponseEntity<ApiResponse<BookingConflictPayload>> handleBookingConflict(BookingConflictException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error(ex.getMessage(), ex.getConflictPayload()));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

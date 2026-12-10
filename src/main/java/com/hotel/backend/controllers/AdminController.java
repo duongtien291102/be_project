@@ -6,13 +6,16 @@ import com.hotel.backend.dto.UpdateRolePermissionsRequest;
 import com.hotel.backend.dto.UserSummaryDto;
 import com.hotel.backend.models.Role;
 import com.hotel.backend.services.AdminService;
+import com.hotel.backend.services.RealtimeNotificationService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/admin")
@@ -20,6 +23,7 @@ import java.util.List;
 public class AdminController {
 
     private final AdminService adminService;
+    private final RealtimeNotificationService realtimeNotificationService;
 
     /**
      * Trao quyền / gán vai trò cho người dùng
@@ -31,6 +35,10 @@ public class AdminController {
             @PathVariable String userId,
             @Valid @RequestBody GrantRoleRequest request) {
         UserSummaryDto updated = adminService.grantRolesToUser(userId, request.getRoles());
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", updated.getId() != null ? updated.getId() : userId);
+        payload.put("name", updated.getFullName() != null ? updated.getFullName() : updated.getUsername());
+        realtimeNotificationService.broadcast("STAFF_UPDATED", payload);
         return ResponseEntity.ok(ApiResponse.ok("SysAdmin đã trao quyền / cập nhật vai trò thành công cho người dùng", updated));
     }
 
@@ -44,6 +52,10 @@ public class AdminController {
             @PathVariable String roleId,
             @Valid @RequestBody UpdateRolePermissionsRequest request) {
         Role updated = adminService.updateRolePermissions(roleId, request.getPermissions());
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", updated.getId() != null ? updated.getId() : roleId);
+        payload.put("name", updated.getName() != null ? updated.getName() : roleId);
+        realtimeNotificationService.broadcast("ROLES_UPDATED", payload);
         return ResponseEntity.ok(ApiResponse.ok("SysAdmin đã cập nhật quyền hạn cho vai trò: " + roleId, updated));
     }
 
@@ -72,6 +84,10 @@ public class AdminController {
     @PatchMapping("/users/{userId}/toggle-status")
     public ResponseEntity<ApiResponse<UserSummaryDto>> toggleUserStatus(@PathVariable String userId) {
         UserSummaryDto updated = adminService.toggleUserActive(userId);
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", updated.getId() != null ? updated.getId() : userId);
+        payload.put("name", updated.getFullName() != null ? updated.getFullName() : updated.getUsername());
+        realtimeNotificationService.broadcast("STAFF_UPDATED", payload);
         return ResponseEntity.ok(ApiResponse.ok("Đã cập nhật trạng thái hoạt động của tài khoản", updated));
     }
 }
