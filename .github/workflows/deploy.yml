@@ -14,6 +14,17 @@ jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
 
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --eval 'db.adminCommand({ ping: 1 })' --quiet"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -29,6 +40,9 @@ jobs:
         run: chmod +x mvnw
 
       - name: Build JAR with Maven
+        env:
+          MONGODB_URI: mongodb://localhost:27017/hotel_ci_test
+          JWT_SECRET: Y2ktdGVzdC1qd3Qtc2VjcmV0LWtleS1mb3ItZ2l0aHViLWFjdGlvbnMtb25seS0yNTYtYml0cw==
         run: ./mvnw clean package --batch-mode
 
       - name: Setup SSH
