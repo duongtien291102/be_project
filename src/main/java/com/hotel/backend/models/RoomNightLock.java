@@ -29,6 +29,8 @@ public class RoomNightLock {
 
     private String bookingId;
     private String sagaId;
+    private String userId;
+    private String clientIp;
 
     /**
      * "HOLD" or "CONFIRMED".

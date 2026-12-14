@@ -44,6 +44,6 @@ public class StaffRequest {
     @Size(max = 64, message = "Thông tin đăng nhập cuối quá dài")
     private String lastLogin;
 
-    @Pattern(regexp = "^$|.{6,100}", message = "Mật khẩu phải từ 6 đến 100 ký tự")
+    @Pattern(regexp = "^$|.{8,100}", message = "Mật khẩu phải từ 8 đến 100 ký tự")
     private String password;
 }

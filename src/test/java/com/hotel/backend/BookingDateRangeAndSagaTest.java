@@ -6,14 +6,23 @@ import com.hotel.backend.dto.RoomAvailabilityDto;
 import com.hotel.backend.exception.BookingConflictException;
 import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.BookingSaga;
+import com.hotel.backend.models.HoldAttempt;
 import com.hotel.backend.models.Room;
 import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.models.Transaction;
+import com.hotel.backend.models.User;
+import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.repositories.BookingSagaRepository;
+import com.hotel.backend.repositories.HoldAttemptRepository;
 import com.hotel.backend.repositories.RoomNightLockRepository;
 import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.repositories.TransactionRepository;
+import com.hotel.backend.repositories.UserRepository;
+import com.hotel.backend.repositories.WaitlistRepository;
+import com.hotel.backend.services.HoldCircuitBreakerService;
+import com.hotel.backend.services.TrustScoreService;
+import com.hotel.backend.services.WaitlistService;
 import com.hotel.backend.services.saga.BookingHoldExpiryScheduler;
 import com.hotel.backend.services.saga.BookingSagaOrchestrator;
 import org.junit.jupiter.api.AfterEach;
@@ -63,6 +72,24 @@ class BookingDateRangeAndSagaTest {
 
     @Autowired
     private RoomNightLockRepository roomNightLockRepository;
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private HoldAttemptRepository holdAttemptRepository;
+
+    @Autowired
+    private TrustScoreService trustScoreService;
+
+    @Autowired
+    private HoldCircuitBreakerService holdCircuitBreakerService;
+
+    @Autowired
+    private WaitlistService waitlistService;
+
+    @Autowired
+    private WaitlistRepository waitlistRepository;
 
     @Autowired
     private BookingSagaRepository bookingSagaRepository;
@@ -496,5 +523,292 @@ class BookingDateRangeAndSagaTest {
                 .hasSize(2)
                 .extracting(RoomNightLock::getStayDate)
                 .containsExactlyInAnyOrder("2027-05-01", "2027-05-02");
+    }
+
+    @Test
+    void testConcurrent100Requests_OnlyOneWinner_AndServerEnforcesVietQrHold() throws InterruptedException {
+        saveTestRoom("TEST-RM-601", "Test Suite 601", "Suite", 2_000_000.0);
+
+        int threadCount = 100;
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch readyLatch = new CountDownLatch(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(threadCount);
+
+        List<Booking> winners = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger conflictCount = new AtomicInteger(0);
+        List<Throwable> unexpectedErrors = Collections.synchronizedList(new ArrayList<>());
+
+        try {
+            for (int i = 0; i < threadCount; i++) {
+                final int idx = i;
+                executor.submit(() -> {
+                    readyLatch.countDown();
+                    try {
+                        startLatch.await();
+                        // Client tries to send depositAmount=0.0 with VietQR; server must enforce 30% deposit + HOLD
+                        Booking req = buildBookingRequest(
+                                "TEST-BK-100-" + idx,
+                                "TEST-RM-601",
+                                "2027-06-10",
+                                "2027-06-12",
+                                "TEST Burst Guest " + idx,
+                                0.0,
+                                "VietQR"
+                        );
+                        Booking created = bookingSagaOrchestrator.createBookingWithSaga(
+                                req,
+                                buildTestCustomer("BURST-" + idx),
+                                false,
+                                null,
+                                false
+                        );
+                        trackedBookingIds.add(created.getId());
+                        winners.add(created);
+                    } catch (BookingConflictException ex) {
+                        conflictCount.incrementAndGet();
+                    } catch (Throwable t) {
+                        unexpectedErrors.add(t);
+                    } finally {
+                        doneLatch.countDown();
+                    }
+                });
+            }
+
+            assertThat(readyLatch.await(15, TimeUnit.SECONDS)).isTrue();
+            startLatch.countDown();
+            assertThat(doneLatch.await(90, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(unexpectedErrors).isEmpty();
+        assertThat(winners).hasSize(1);
+        assertThat(conflictCount.get()).isEqualTo(99);
+
+        Booking winner = winners.get(0);
+        assertThat(winner.getStatus()).isEqualTo("Đang giữ chỗ");
+        assertThat(winner.getDepositAmount()).isEqualTo(1_200_000.0);
+
+        List<RoomNightLock> locks = roomNightLockRepository
+                .findByRoomIdAndStayDateGreaterThanEqualAndStayDateLessThan(
+                        "TEST-RM-601", "2027-06-10", "2027-06-12");
+
+        assertThat(locks)
+                .hasSize(2)
+                .extracting(RoomNightLock::getStayDate)
+                .containsExactlyInAnyOrder("2027-06-10", "2027-06-11");
+        assertThat(locks)
+                .extracting(RoomNightLock::getBookingId)
+                .containsOnly(winner.getId());
+        assertThat(locks)
+                .extracting(RoomNightLock::getLockType)
+                .containsOnly("HOLD");
+    }
+
+    @Test
+    void testConfirmCustomerQrPayment_AllowsOnlyOneExtensionAndVerifiesDeposit() {
+        saveTestRoom("TEST-RM-701", "Test Suite 701", "Suite", 2_000_000.0);
+        UserPrincipal customer = buildTestCustomer("QR-EXT");
+
+        Booking created = bookingSagaOrchestrator.createBookingWithSaga(
+                buildBookingRequest("TEST-BK-QREXT-1", "TEST-RM-701", "2027-07-10", "2027-07-12",
+                        "TEST QR Guest", 0.0, "VietQR"),
+                customer,
+                false,
+                null,
+                false
+        );
+        trackedBookingIds.add(created.getId());
+        assertThat(created.getStatus()).isEqualTo("Đang giữ chỗ");
+        assertThat(created.getDepositAmount()).isEqualTo(1_200_000.0);
+
+        // Underpaid amount must be rejected
+        com.hotel.backend.models.Transaction underpaidTx = com.hotel.backend.models.Transaction.builder()
+                .amount(500_000.0)
+                .build();
+        assertThatThrownBy(() -> bookingSagaOrchestrator.confirmCustomerQrPaymentSaga(
+                created.getId(), underpaidTx, customer))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("thấp hơn tiền cọc");
+
+        // Valid deposit amount succeeds once, extends HOLD by ~10 min (not CONFIRMED)
+        com.hotel.backend.models.Transaction validTx = com.hotel.backend.models.Transaction.builder()
+                .amount(1_200_000.0)
+                .build();
+        var result = bookingSagaOrchestrator.confirmCustomerQrPaymentSaga(created.getId(), validTx, customer);
+        Booking updated = (Booking) result.get("booking");
+        assertThat(updated.getStatus()).isEqualTo("Chờ xác nhận thanh toán");
+        assertThat(updated.getHoldExtensionCount()).isEqualTo(1);
+        assertThat(roomNightLockRepository.findByBookingId(created.getId()))
+                .hasSize(2)
+                .extracting(RoomNightLock::getLockType)
+                .containsOnly("HOLD");
+
+        // Second self-extension attempt must be rejected
+        assertThatThrownBy(() -> bookingSagaOrchestrator.confirmCustomerQrPaymentSaga(
+                created.getId(), validTx, customer))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("tối đa 1 lần");
+    }
+
+    @Test
+    void testAntiAbuseP1_ConcurrentHoldLimit_TrustGate_AndPenaltyBan() {
+        saveTestRoom("TEST-RM-801", "Test Suite 801", "Suite", 2_000_000.0);
+        saveTestRoom("TEST-RM-802", "Test Suite 802", "Suite", 2_000_000.0);
+
+        String testUserId = "TEST-USER-P1-" + UUID.randomUUID().toString().substring(0, 8);
+        User testUser = User.builder()
+                .id(testUserId)
+                .username(testUserId.toLowerCase())
+                .password("encoded")
+                .fullName("TEST P1 User")
+                .email(testUserId.toLowerCase() + "@test.local")
+                .roleId("ROLE_USER")
+                .roles(Set.of("ROLE_USER"))
+                .active(true)
+                .trustScore(30)
+                .holdExpiredCount24h(0)
+                .phoneVerified(false)
+                .createdAt(Instant.now())
+                .build();
+        userRepository.save(testUser);
+
+        try {
+            UserPrincipal principal = UserPrincipal.create(testUser);
+
+            // 1. First VietQR HOLD (2 nights) succeeds; user trust is 40 (base 30 + email 10) -> max 4 held nights
+            Booking first = bookingSagaOrchestrator.createBookingWithSaga(
+                    buildBookingRequest("TEST-BK-P1-1", "TEST-RM-801", "2027-08-10", "2027-08-12",
+                            "TEST P1 Guest", 0.0, "VietQR"),
+                    principal, false, null, false, "198.51.100.10", null);
+            trackedBookingIds.add(first.getId());
+            assertThat(first.getStatus()).isEqualTo("Đang giữ chỗ");
+
+            // 2. Trying to hold 3 more nights (total 5 > 4) is rejected with CONCURRENT_LIMIT
+            assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                    buildBookingRequest("TEST-BK-P1-2", "TEST-RM-802", "2027-08-10", "2027-08-13",
+                            "TEST P1 Guest", 0.0, "VietQR"),
+                    principal, false, null, false, "198.51.100.10", null))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("giữ chỗ đồng thời tối đa");
+
+            // 3. Record 1 expired hold penalty -> trust drops from 40 to 25 (< 40), blocking QR self-extension
+            User after1 = trustScoreService.recordExpiredHoldPenalty(testUserId);
+            assertThat(after1.getTrustScore()).isLessThan(40);
+
+            assertThatThrownBy(() -> bookingSagaOrchestrator.confirmCustomerQrPaymentSaga(
+                    first.getId(),
+                    Transaction.builder().amount(first.getDepositAmount()).build(),
+                    principal))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Điểm tin cậy tài khoản");
+
+            // 4. Record 2 more expired holds (total 3 in 24h) -> user gets 30-min hold ban
+            trustScoreService.recordExpiredHoldPenalty(testUserId);
+            User after3 = trustScoreService.recordExpiredHoldPenalty(testUserId);
+            assertThat(after3.getHoldExpiredCount24h()).isEqualTo(3);
+            assertThat(after3.getHoldBannedUntil()).isAfter(Instant.now());
+
+            // 5. Next hold attempt while banned is rejected and logged as BANNED
+            assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                    buildBookingRequest("TEST-BK-P1-3", "TEST-RM-802", "2027-08-20", "2027-08-21",
+                            "TEST P1 Guest", 0.0, "VietQR"),
+                    principal, false, null, false, "198.51.100.10", null))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("tạm hạn chế giữ phòng");
+
+            List<HoldAttempt> attempts = holdAttemptRepository.findByUserIdOrderByCreatedAtDesc(testUserId);
+            assertThat(attempts)
+                    .extracting(HoldAttempt::getOutcome)
+                    .contains("SUCCESS", "CONCURRENT_LIMIT", "BANNED");
+
+            // 6. Verify 24h window reset: 2 expired holds 25h ago + 1 new expired hold -> count resets to 1, no ban
+            User staleWindowUser = userRepository.findById(testUserId).orElseThrow();
+            staleWindowUser.setHoldExpiredCount24h(2);
+            staleWindowUser.setHoldExpiredWindowStart(Instant.now().minus(25, java.time.temporal.ChronoUnit.HOURS));
+            staleWindowUser.setHoldBannedUntil(null);
+            userRepository.save(staleWindowUser);
+            trustScoreService.invalidateCache(testUserId);
+
+            User afterWindowReset = trustScoreService.recordExpiredHoldPenalty(testUserId);
+            assertThat(afterWindowReset.getHoldExpiredCount24h()).isEqualTo(1);
+            assertThat(afterWindowReset.getHoldBannedUntil()).isNull();
+        } finally {
+            userRepository.deleteById(testUserId);
+            mongoTemplate.remove(Query.query(Criteria.where("userId").is(testUserId)), HoldAttempt.class);
+        }
+    }
+
+    @Test
+    void testPhase3P2_CircuitBreakerCritical_AndWaitlistPriorityHandoff() {
+        saveTestRoom("TEST-RM-901", "Test Suite 901", "Suite", 2_000_000.0);
+        saveTestRoom("TEST-RM-902", "Test Suite 902", "Suite", 2_100_000.0);
+
+        UserPrincipal userA = buildTestCustomer("WL-A");
+        UserPrincipal userB = buildTestCustomer("WL-B");
+        UserPrincipal userC = buildTestCustomer("WL-C");
+
+        try {
+            // 1. Circuit Breaker CRITICAL blocks users with trust < 50
+            holdCircuitBreakerService.setTestOverrideState(HoldCircuitBreakerService.CircuitState.CRITICAL);
+            assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                    buildBookingRequest("TEST-BK-CB-1", "TEST-RM-901", "2027-09-10", "2027-09-12",
+                            "TEST CB Guest", 0.0, "VietQR"),
+                    userA, false, null, false))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("điểm tin cậy >= 50");
+            holdCircuitBreakerService.setTestOverrideState(null);
+
+            // 2. User A holds TEST-RM-901; User B registers Waitlist for same room & dates
+            Booking heldByA = bookingSagaOrchestrator.createBookingWithSaga(
+                    buildBookingRequest("TEST-BK-WL-A", "TEST-RM-901", "2027-09-10", "2027-09-12",
+                            "TEST WL User A", 0.0, "VietQR"),
+                    userA, false, null, false);
+            trackedBookingIds.add(heldByA.getId());
+
+            WaitlistEntry wlEntry = waitlistService.registerWaitlist(userB, "TEST-RM-901", "2027-09-10", "2027-09-12");
+            assertThat(wlEntry.getStatus()).isEqualTo("WAITING");
+
+            // 3. Force User A's hold to expire -> Scheduler expires hold & notifies User B
+            Booking storedA = bookingRepository.findById(heldByA.getId()).orElseThrow();
+            storedA.setHoldExpiresAt(Instant.now().minusSeconds(60));
+            bookingRepository.save(storedA);
+            bookingHoldExpiryScheduler.sweepExpiredBookingHolds();
+
+            WaitlistEntry notifiedB = waitlistRepository.findById(wlEntry.getId()).orElseThrow();
+            assertThat(notifiedB.getStatus()).isEqualTo("NOTIFIED");
+            assertThat(notifiedB.getPriorityExpiresAt()).isAfter(Instant.now());
+
+            // 4. User C (not prioritized) tries to book during User B's priority window -> 409 Conflict with alternatives
+            assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                    buildBookingRequest("TEST-BK-WL-C", "TEST-RM-901", "2027-09-10", "2027-09-12",
+                            "TEST WL User C", 0.0, "VietQR"),
+                    userC, false, null, false))
+                    .isInstanceOf(BookingConflictException.class)
+                    .hasMessageContaining("ưu tiên cho khách đăng ký danh sách chờ")
+                    .satisfies(ex -> {
+                        BookingConflictPayload payload = ((BookingConflictException) ex).getConflictPayload();
+                        assertThat(payload.isWaitlistEligible()).isTrue();
+                        assertThat(payload.getAlternativeRooms()).isNotEmpty();
+                        assertThat(payload.getAlternativeRooms())
+                                .allMatch(dto -> dto.getCurrentGuest() == null);
+                    });
+
+            // 5. User B (prioritized waiter) books successfully -> waitlist entry marked CONVERTED
+            Booking wonByB = bookingSagaOrchestrator.createBookingWithSaga(
+                    buildBookingRequest("TEST-BK-WL-B", "TEST-RM-901", "2027-09-10", "2027-09-12",
+                            "TEST WL User B", 0.0, "VietQR"),
+                    userB, false, null, false);
+            trackedBookingIds.add(wonByB.getId());
+            assertThat(wonByB.getStatus()).isEqualTo("Đang giữ chỗ");
+
+            WaitlistEntry convertedB = waitlistRepository.findById(wlEntry.getId()).orElseThrow();
+            assertThat(convertedB.getStatus()).isEqualTo("CONVERTED");
+        } finally {
+            holdCircuitBreakerService.setTestOverrideState(null);
+            mongoTemplate.remove(Query.query(Criteria.where("roomId").is("TEST-RM-901")), WaitlistEntry.class);
+            mongoTemplate.remove(Query.query(Criteria.where("roomId").is("TEST-RM-901")), HoldAttempt.class);
+        }
     }
 }

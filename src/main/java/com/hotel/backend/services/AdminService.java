@@ -6,6 +6,8 @@ import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -73,7 +75,20 @@ public class AdminService {
     }
 
     public List<UserSummaryDto> getAllUsers() {
-        return userRepository.findAll().stream()
+        return getAllUsers(null, null);
+    }
+
+    public List<UserSummaryDto> getAllUsers(Integer page, Integer size) {
+        if (page != null && size != null) {
+            int safePage = Math.max(0, page);
+            int safeSize = Math.min(Math.max(1, size), 200);
+            return userRepository.findAll(PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAt")))
+                    .getContent().stream()
+                    .map(this::toSummaryDto)
+                    .collect(Collectors.toList());
+        }
+        return userRepository.findAll(PageRequest.of(0, 500, Sort.by(Sort.Direction.DESC, "createdAt")))
+                .getContent().stream()
                 .map(this::toSummaryDto)
                 .collect(Collectors.toList());
     }
@@ -104,7 +119,12 @@ public class AdminService {
             throw new IllegalArgumentException("Không thể khóa tài khoản quản trị cấp cao SysAdmin.");
         }
 
-        user.setActive(!user.isActive());
+        boolean nextActive = !user.isActive();
+        user.setActive(nextActive);
+        user.setStatus(nextActive ? "active" : "locked");
+        if (!nextActive) {
+            user.setTokenVersion(user.getTokenVersion() + 1);
+        }
         user.setUpdatedAt(Instant.now());
         User saved = userRepository.save(user);
         return toSummaryDto(saved);

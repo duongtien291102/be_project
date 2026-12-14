@@ -58,15 +58,20 @@ public class PaymentSagaService {
         }
 
         double totalAmount = booking.getTotalAmount() != null ? booking.getTotalAmount() : 0.0;
+        double expectedDeposit = (booking.getDepositAmount() != null && booking.getDepositAmount() > 0)
+                ? booking.getDepositAmount()
+                : totalAmount;
         double rawAmount;
         if (txInput != null && txInput.getAmount() != null && txInput.getAmount() > 0) {
+            if (txInput.getAmount() + 1.0 < expectedDeposit) {
+                throw new IllegalArgumentException(
+                        "Số tiền thanh toán (" + Math.round(txInput.getAmount()) + "đ) thấp hơn tiền cọc yêu cầu (" + Math.round(expectedDeposit) + "đ).");
+            }
             rawAmount = txInput.getAmount();
-        } else if (booking.getDepositAmount() != null && booking.getDepositAmount() > 0) {
-            rawAmount = booking.getDepositAmount();
         } else {
-            rawAmount = totalAmount;
+            rawAmount = expectedDeposit;
         }
-        double clampedAmount = Math.min(Math.max(0.0, rawAmount), totalAmount);
+        double clampedAmount = Math.min(Math.max(expectedDeposit, rawAmount), totalAmount);
 
         String customerName = (txInput != null && txInput.getCustomerName() != null && !txInput.getCustomerName().isBlank())
                 ? txInput.getCustomerName().trim()

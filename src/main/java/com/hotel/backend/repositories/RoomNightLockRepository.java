@@ -22,9 +22,17 @@ public interface RoomNightLockRepository extends MongoRepository<RoomNightLock, 
 
     void deleteByBookingId(String bookingId);
 
+    void deleteByBookingIdAndRoomId(String bookingId, String roomId);
+
     void deleteByBookingIdAndStayDateGreaterThanEqual(String bookingId, String fromDate);
 
     List<RoomNightLock> findByLockTypeAndExpiresAtBefore(String lockType, Instant now);
+
+    long countByLockTypeAndExpiresAtAfter(String lockType, Instant now);
+
+    long countByLockTypeAndUserIdAndExpiresAtAfter(String lockType, String userId, Instant now);
+
+    long countByLockTypeAndClientIpAndExpiresAtAfter(String lockType, String clientIp, Instant now);
 
     boolean existsByBookingId(String bookingId);
 }

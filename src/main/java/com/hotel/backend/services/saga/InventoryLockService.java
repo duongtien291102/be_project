@@ -31,6 +31,19 @@ public class InventoryLockService {
             LocalDate checkOut,
             String lockType,
             Instant expiresAt) {
+        return acquireRoomNights(sagaId, bookingId, roomId, checkIn, checkOut, lockType, expiresAt, null, null);
+    }
+
+    public List<RoomNightLock> acquireRoomNights(
+            String sagaId,
+            String bookingId,
+            String roomId,
+            LocalDate checkIn,
+            LocalDate checkOut,
+            String lockType,
+            Instant expiresAt,
+            String userId,
+            String clientIp) {
         if (checkIn == null || checkOut == null || !checkOut.isAfter(checkIn)) {
             throw new IllegalArgumentException("Ngày trả phòng phải sau ngày nhận phòng ít nhất 1 đêm.");
         }
@@ -62,6 +75,8 @@ public class InventoryLockService {
                     .stayDate(stayDate)
                     .bookingId(bookingId)
                     .sagaId(sagaId)
+                    .userId(userId)
+                    .clientIp(clientIp)
                     .lockType(normalizedLockType)
                     .expiresAt(effectiveExpiry)
                     .createdAt(now)
@@ -70,7 +85,7 @@ public class InventoryLockService {
                 insertedLocks.add(roomNightLockRepository.insert(lock));
             } catch (DuplicateKeyException ex) {
                 if (!insertedLocks.isEmpty()) {
-                    roomNightLockRepository.deleteByBookingId(bookingId);
+                    roomNightLockRepository.deleteAll(insertedLocks);
                     log.warn("Compensated {} partial room-night locks for booking {} after conflict on {}",
                             insertedLocks.size(), bookingId, stayDate);
                 }
@@ -102,6 +117,22 @@ public class InventoryLockService {
         return insertedLocks;
     }
 
+    public void extendHoldExpiry(String bookingId, Instant newExpiry) {
+        if (bookingId == null || bookingId.isBlank() || newExpiry == null) {
+            return;
+        }
+        List<RoomNightLock> locks = roomNightLockRepository.findByBookingId(bookingId);
+        if (locks.isEmpty()) {
+            return;
+        }
+        for (RoomNightLock lock : locks) {
+            if ("HOLD".equals(lock.getLockType())) {
+                lock.setExpiresAt(newExpiry);
+            }
+        }
+        roomNightLockRepository.saveAll(locks);
+    }
+
     public void confirmRoomNights(String bookingId) {
         if (bookingId == null || bookingId.isBlank()) {
             return;
@@ -122,6 +153,13 @@ public class InventoryLockService {
             return;
         }
         roomNightLockRepository.deleteByBookingId(bookingId);
+    }
+
+    public void releaseRoomNightsForRoom(String bookingId, String roomId) {
+        if (bookingId == null || bookingId.isBlank() || roomId == null || roomId.isBlank()) {
+            return;
+        }
+        roomNightLockRepository.deleteByBookingIdAndRoomId(bookingId, roomId);
     }
 
     public void releaseRoomNightsFromDate(String bookingId, LocalDate fromDate) {

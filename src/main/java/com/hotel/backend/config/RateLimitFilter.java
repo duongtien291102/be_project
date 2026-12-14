@@ -27,20 +27,29 @@ public class RateLimitFilter extends OncePerRequestFilter {
         String method = request.getMethod();
         String uri = request.getRequestURI();
 
-        boolean isRateLimitedEndpoint = "POST".equalsIgnoreCase(method)
+        boolean isAuthEndpoint = "POST".equalsIgnoreCase(method)
                 && ("/api/auth/login".equals(uri) || "/api/auth/register".equals(uri));
+        boolean isHeavyEndpoint = ("POST".equalsIgnoreCase(method) && "/api/public/bookings".equals(uri))
+                || ("GET".equalsIgnoreCase(method) && "/api/public/rooms/availability".equals(uri));
 
-        if (!isRateLimitedEndpoint) {
+        if (!isAuthEndpoint && !isHeavyEndpoint) {
             filterChain.doFilter(request, response);
             return;
         }
 
+        int maxRequests = isAuthEndpoint ? MAX_REQUESTS_PER_WINDOW : 60;
         String clientIp = request.getRemoteAddr() != null ? request.getRemoteAddr() : "unknown";
         String key = clientIp + ":" + uri;
         long now = System.currentTimeMillis();
 
         if (requestLogs.size() > MAX_TRACKED_KEYS) {
-            requestLogs.clear();
+            requestLogs.entrySet().removeIf(entry -> {
+                Deque<Long> q = entry.getValue();
+                synchronized (q) {
+                    Long last = q.peekLast();
+                    return last == null || now - last > WINDOW_MS;
+                }
+            });
         }
 
         Deque<Long> timestamps = requestLogs.computeIfAbsent(key, k -> new ArrayDeque<>());
@@ -49,7 +58,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
             while (!timestamps.isEmpty() && now - timestamps.peekFirst() > WINDOW_MS) {
                 timestamps.pollFirst();
             }
-            if (timestamps.size() >= MAX_REQUESTS_PER_WINDOW) {
+            if (timestamps.size() >= maxRequests) {
                 allowed = false;
             } else {
                 timestamps.addLast(now);

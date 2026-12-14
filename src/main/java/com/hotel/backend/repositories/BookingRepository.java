@@ -1,6 +1,8 @@
 package com.hotel.backend.repositories;
 
 import com.hotel.backend.models.Booking;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.mongodb.repository.MongoRepository;
 import org.springframework.stereotype.Repository;
 
@@ -12,6 +14,9 @@ import java.util.Optional;
 @Repository
 public interface BookingRepository extends MongoRepository<Booking, String> {
     List<Booking> findAllByOrderByCreatedAtDesc();
+    Page<Booking> findAllByOrderByCreatedAtInstantDesc(Pageable pageable);
+    List<Booking> findByUserId(String userId);
+    Page<Booking> findByUserIdOrderByCreatedAtInstantDesc(String userId, Pageable pageable);
     List<Booking> findByUserIdOrUsername(String userId, String username);
     List<Booking> findByCccd(String cccd);
 

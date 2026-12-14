@@ -19,6 +19,9 @@ import java.util.concurrent.TimeUnit;
 @Service
 public class RealtimeNotificationService {
 
+    private static final int MAX_EMITTERS = 200;
+    private static final long SSE_TIMEOUT_MS = 30 * 60 * 1000L;
+
     private final CopyOnWriteArrayList<SseEmitter> emitters = new CopyOnWriteArrayList<>();
     private final ScheduledExecutorService heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "sse-heartbeat");
@@ -43,7 +46,14 @@ public class RealtimeNotificationService {
     }
 
     public SseEmitter subscribe() {
-        SseEmitter emitter = new SseEmitter(0L);
+        while (emitters.size() >= MAX_EMITTERS) {
+            SseEmitter oldest = emitters.remove(0);
+            try {
+                oldest.complete();
+            } catch (Exception ignored) {
+            }
+        }
+        SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
         emitters.add(emitter);
 
         emitter.onCompletion(() -> emitters.remove(emitter));

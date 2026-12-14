@@ -23,7 +23,19 @@ public class UserPrincipal implements UserDetails {
     private final String email;
     private final String fullName;
     private final boolean active;
+    private final long tokenVersion;
     private final Collection<? extends GrantedAuthority> authorities;
+
+    public UserPrincipal(
+            String id,
+            String username,
+            String password,
+            String email,
+            String fullName,
+            boolean active,
+            Collection<? extends GrantedAuthority> authorities) {
+        this(id, username, password, email, fullName, active, 0L, authorities);
+    }
 
     public static UserPrincipal create(User user) {
         return create(user, Collections.emptyMap());
@@ -61,6 +73,7 @@ public class UserPrincipal implements UserDetails {
                 user.getEmail(),
                 user.getFullName(),
                 user.isActive(),
+                user.getTokenVersion(),
                 authorities
         );
     }

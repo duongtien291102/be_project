@@ -12,6 +12,7 @@ import com.hotel.backend.models.Role;
 import com.hotel.backend.models.Room;
 import com.hotel.backend.models.Transaction;
 import com.hotel.backend.models.User;
+import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.repositories.BookingSagaRepository;
 import com.hotel.backend.repositories.RoleRepository;
@@ -19,12 +20,17 @@ import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.repositories.TransactionRepository;
 import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.services.AuditLogService;
+import com.hotel.backend.services.HoldCircuitBreakerService;
 import com.hotel.backend.services.RealtimeNotificationService;
 import com.hotel.backend.services.RoomAvailabilityService;
+import com.hotel.backend.services.WaitlistService;
 import com.hotel.backend.services.saga.BookingSagaOrchestrator;
 import com.hotel.backend.services.saga.InventoryLockService;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
@@ -68,6 +74,8 @@ public class PublicApiController {
     private final BookingSagaOrchestrator bookingSagaOrchestrator;
     private final InventoryLockService inventoryLockService;
     private final AuditLogService auditLogService;
+    private final WaitlistService waitlistService;
+    private final HoldCircuitBreakerService holdCircuitBreakerService;
 
     private LocalDate parseRequiredLocalDate(String raw, String fieldName) {
         if (raw == null || raw.isBlank()) {
@@ -158,17 +166,50 @@ public class PublicApiController {
                 || (user.getRoles() != null && user.getRoles().contains("ROLE_SYSADMIN"));
     }
 
-    private boolean isBookingOwnedBy(Booking booking, UserPrincipal principal, String userCccd) {
+    private boolean isAdminOrSysAdminAccount(User user) {
+        return isSysAdminAccount(user)
+                || "ROLE_ADMIN".equalsIgnoreCase(user.getRoleId())
+                || (user.getRoles() != null && user.getRoles().contains("ROLE_ADMIN"));
+    }
+
+    private boolean isBookingOwnedBy(Booking booking, UserPrincipal principal) {
         if (booking == null || principal == null) {
             return false;
         }
-        if (principal.getId() != null && principal.getId().equals(booking.getUserId())) {
-            return true;
+        if (principal.getId() != null && booking.getUserId() != null) {
+            return principal.getId().equals(booking.getUserId());
         }
-        if (principal.getUsername() != null && principal.getUsername().equalsIgnoreCase(booking.getUsername())) {
-            return true;
+        return booking.getUserId() == null
+                && principal.getUsername() != null
+                && principal.getUsername().equalsIgnoreCase(booking.getUsername());
+    }
+
+    private User sanitizeStaffForResponse(User user) {
+        if (user == null) {
+            return null;
         }
-        return userCccd != null && !userCccd.isBlank() && userCccd.equals(booking.getCccd());
+        return User.builder()
+                .id(user.getId())
+                .username(user.getUsername())
+                .fullName(user.getFullName())
+                .name(user.getName())
+                .roleId(user.getRoleId())
+                .roleName(user.getRoleName())
+                .department(user.getDepartment())
+                .avatar(user.getAvatar())
+                .shift(user.getShift())
+                .joinDate(user.getJoinDate())
+                .notes(user.getNotes())
+                .status(user.getStatus())
+                .email(user.getEmail())
+                .phone(user.getPhone())
+                .lastLogin(user.getLastLogin())
+                .roles(user.getRoles())
+                .customPermissions(user.getCustomPermissions())
+                .active(user.isActive())
+                .createdAt(user.getCreatedAt())
+                .updatedAt(user.getUpdatedAt())
+                .build();
     }
 
     private List<Booking> sortBookingsNewestFirst(List<Booking> list) {
@@ -180,8 +221,25 @@ public class PublicApiController {
     }
 
     @GetMapping("/rooms")
-    public ResponseEntity<ApiResponse<List<Room>>> getRooms() {
-        return ResponseEntity.ok(ApiResponse.ok(roomRepository.findAll()));
+    public ResponseEntity<ApiResponse<List<Room>>> getRooms(@AuthenticationPrincipal UserPrincipal currentUser) {
+        List<Room> rooms = roomRepository.findAll();
+        if (currentUser == null || !isStaffBookingHandler(currentUser)) {
+            rooms = rooms.stream().map(r -> Room.builder()
+                    .id(r.getId())
+                    .name(r.getName())
+                    .type(r.getType())
+                    .price(r.getPrice())
+                    .status(r.getStatus())
+                    .image(r.getImage())
+                    .beds(r.getBeds())
+                    .view(r.getView())
+                    .size(r.getSize())
+                    .maxGuests(r.getMaxGuests())
+                    .createdAt(r.getCreatedAt())
+                    .updatedAt(r.getUpdatedAt())
+                    .build()).toList();
+        }
+        return ResponseEntity.ok(ApiResponse.ok(rooms));
     }
 
     @GetMapping("/rooms/availability")
@@ -189,11 +247,15 @@ public class PublicApiController {
             @RequestParam String checkIn,
             @RequestParam String checkOut,
             @RequestParam(defaultValue = "ALL") String type,
-            @RequestParam(required = false) Integer guests) {
+            @RequestParam(required = false) Integer guests,
+            @AuthenticationPrincipal UserPrincipal currentUser) {
         LocalDate checkInDate = parseRequiredLocalDate(checkIn, "checkIn");
         LocalDate checkOutDate = parseRequiredLocalDate(checkOut, "checkOut");
-        return ResponseEntity.ok(ApiResponse.ok(
-                roomAvailabilityService.searchAvailability(checkInDate, checkOutDate, type, guests)));
+        List<RoomAvailabilityDto> list = roomAvailabilityService.searchAvailability(checkInDate, checkOutDate, type, guests);
+        if (currentUser == null || !isStaffBookingHandler(currentUser)) {
+            list.forEach(dto -> dto.setCurrentGuest(null));
+        }
+        return ResponseEntity.ok(ApiResponse.ok(list));
     }
 
     @GetMapping("/rooms/{id}/calendar")
@@ -264,19 +326,21 @@ public class PublicApiController {
 
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/bookings")
-    public ResponseEntity<ApiResponse<List<Booking>>> getBookings(@AuthenticationPrincipal UserPrincipal currentUser) {
+    public ResponseEntity<ApiResponse<List<Booking>>> getBookings(
+            @RequestParam(required = false) Integer page,
+            @RequestParam(required = false) Integer size,
+            @AuthenticationPrincipal UserPrincipal currentUser) {
+        int safePage = page != null ? Math.max(0, page) : 0;
+        int safeSize = size != null ? Math.min(Math.max(1, size), 200) : 500;
+        var pageable = PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAtInstant"));
+
         if (isStaffBookingHandler(currentUser)) {
-            return ResponseEntity.ok(ApiResponse.ok(sortBookingsNewestFirst(bookingRepository.findAll())));
+            List<Booking> list = bookingRepository.findAllByOrderByCreatedAtInstantDesc(pageable).getContent();
+            return ResponseEntity.ok(ApiResponse.ok(sortBookingsNewestFirst(list)));
         }
 
-        String userCccd = userRepository.findById(currentUser.getId())
-                .map(User::getCccd)
-                .orElse(null);
-
-        List<Booking> ownBookings = bookingRepository.findAll().stream()
-                .filter(b -> isBookingOwnedBy(b, currentUser, userCccd))
-                .toList();
-
+        List<Booking> ownBookings = bookingRepository.findByUserIdOrderByCreatedAtInstantDesc(currentUser.getId(), pageable)
+                .getContent();
         return ResponseEntity.ok(ApiResponse.ok(sortBookingsNewestFirst(ownBookings)));
     }
 
@@ -285,15 +349,18 @@ public class PublicApiController {
     public ResponseEntity<ApiResponse<Booking>> createBooking(
             @Valid @RequestBody Booking booking,
             @RequestHeader(value = "X-Idempotency-Key", required = false) String idempotencyKey,
+            @RequestHeader(value = "X-Captcha-Token", required = false) String captchaToken,
             @RequestParam(value = "simulatePaymentFailure", defaultValue = "false") boolean simulatePaymentFailure,
-            @AuthenticationPrincipal UserPrincipal currentUser) {
+            @AuthenticationPrincipal UserPrincipal currentUser,
+            HttpServletRequest httpRequest) {
         boolean isStaff = isStaffBookingHandler(currentUser);
         boolean effectiveSimulateFailure = simulatePaymentFailure
                 && hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN");
+        String clientIp = httpRequest != null ? httpRequest.getRemoteAddr() : null;
         Booking saved = bookingSagaOrchestrator.createBookingWithSaga(
-                booking, currentUser, isStaff, idempotencyKey, effectiveSimulateFailure);
+                booking, currentUser, isStaff, idempotencyKey, effectiveSimulateFailure, clientIp, captchaToken);
         String message = "Đang giữ chỗ".equals(saved.getStatus())
-                ? "Đã giữ chỗ phòng tạm thời trong 10 phút, vui lòng hoàn tất thanh toán VietQR"
+                ? "Đã giữ chỗ phòng tạm thời trong 30 giây, vui lòng hoàn tất thanh toán VietQR"
                 : "Đặt phòng thành công";
         return ResponseEntity.ok(ApiResponse.ok(message, saved));
     }
@@ -320,16 +387,15 @@ public class PublicApiController {
             boolean isStaff = isStaffBookingHandler(currentUser);
 
             if (!isStaff) {
-                String userCccd = userRepository.findById(currentUser.getId())
-                        .map(User::getCccd)
-                        .orElse(null);
-                if (!isBookingOwnedBy(booking, currentUser, userCccd)) {
+                if (!isBookingOwnedBy(booking, currentUser)) {
                     throw new AccessDeniedException("Bạn không có quyền thao tác trên đơn đặt phòng của khách hàng khác.");
                 }
                 if (!"Đã hủy".equals(status)) {
                     throw new AccessDeniedException("Khách hàng chỉ có thể tự hủy đơn đặt phòng của mình.");
                 }
-                if (!"Đang giữ chỗ".equals(booking.getStatus()) && !"Chờ check-in".equals(booking.getStatus())) {
+                if (!"Đang giữ chỗ".equals(booking.getStatus())
+                        && !"Chờ xác nhận thanh toán".equals(booking.getStatus())
+                        && !"Chờ check-in".equals(booking.getStatus())) {
                     throw new AccessDeniedException("Chỉ có thể hủy đơn khi đang giữ chỗ hoặc chờ check-in.");
                 }
             } else {
@@ -353,6 +419,24 @@ public class PublicApiController {
             );
             return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái thành công", updated));
         }).orElse(ResponseEntity.notFound().build());
+    }
+
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'manage_bookings', 'room_checkin_checkout')")
+    @PutMapping("/bookings/{id}/change-room")
+    public ResponseEntity<ApiResponse<Booking>> changeBookingRoom(
+            @PathVariable String id,
+            @RequestParam String targetRoomId) {
+        Booking existing = bookingRepository.findById(id).orElse(null);
+        String oldRoomId = existing != null ? existing.getRoomId() : null;
+        Booking updated = bookingSagaOrchestrator.changeBookingRoomSaga(id, targetRoomId);
+        auditLogService.log(
+                "CHANGE_BOOKING_ROOM",
+                "BOOKING",
+                id,
+                "Đổi phòng đơn " + id + ": Phòng " + (oldRoomId != null ? oldRoomId : "?")
+                        + " → Phòng " + updated.getRoomId()
+        );
+        return ResponseEntity.ok(ApiResponse.ok("Đổi phòng cho khách thành công", updated));
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'cancel_booking', 'manage_bookings')")
@@ -394,12 +478,14 @@ public class PublicApiController {
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_CASHIER', 'manage_finances', 'view_revenue')")
     @GetMapping("/transactions")
-    public ResponseEntity<ApiResponse<List<Transaction>>> getTransactions() {
-        Comparator<Transaction> cmp = Comparator
-                .comparing(Transaction::getCreatedAtInstant, Comparator.nullsLast(Comparator.reverseOrder()))
-                .thenComparing(Transaction::getId, Comparator.nullsLast(Comparator.reverseOrder()));
-        List<Transaction> sorted = transactionRepository.findAll().stream().sorted(cmp).toList();
-        return ResponseEntity.ok(ApiResponse.ok(sorted));
+    public ResponseEntity<ApiResponse<List<Transaction>>> getTransactions(
+            @RequestParam(required = false) Integer page,
+            @RequestParam(required = false) Integer size) {
+        int safePage = page != null ? Math.max(0, page) : 0;
+        int safeSize = size != null ? Math.min(Math.max(1, size), 200) : 500;
+        var pageable = PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAtInstant"));
+        List<Transaction> list = transactionRepository.findAllByOrderByCreatedAtInstantDesc(pageable).getContent();
+        return ResponseEntity.ok(ApiResponse.ok(list));
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_RECEPTIONIST', 'ROLE_CASHIER', 'manage_finances', 'room_checkin_checkout')")
@@ -438,6 +524,12 @@ public class PublicApiController {
                         double newPaid = Math.min(total, currentPaid + txAmt);
                         booking.setPaidAmount(newPaid);
                         booking.setRemainingAmount(Math.max(0.0, total - newPaid));
+                        if ("Đang giữ chỗ".equals(booking.getStatus()) || "Chờ xác nhận thanh toán".equals(booking.getStatus())) {
+                            inventoryLockService.confirmRoomNights(booking.getId());
+                            booking.setStatus("Chờ check-in");
+                            booking.setHoldExpiresAt(null);
+                            roomAvailabilityService.recomputeTodayRoomStatus(booking.getRoomId());
+                        }
                         bookingRepository.save(booking);
                     }
                 });
@@ -479,10 +571,7 @@ public class PublicApiController {
             }
             Booking linkedBooking = bookingRepository.findById(tx.getBookingId())
                     .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy đơn đặt phòng liên kết."));
-            String userCccd = userRepository.findById(currentUser.getId())
-                    .map(User::getCccd)
-                    .orElse(null);
-            if (!isBookingOwnedBy(linkedBooking, currentUser, userCccd)) {
+            if (!isBookingOwnedBy(linkedBooking, currentUser)) {
                 throw new AccessDeniedException("Bạn không có quyền ghi nhận giao dịch cho đơn của khách hàng khác.");
             }
             if ("Đã hủy".equals(linkedBooking.getStatus()) || "Hết hạn giữ chỗ".equals(linkedBooking.getStatus())) {
@@ -557,7 +646,7 @@ public class PublicApiController {
         return ResponseEntity.ok(ApiResponse.ok(dedupeRoles(roleRepository.findAll())));
     }
 
-    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'config_permissions', 'grant_permissions')")
+    @PreAuthorize("hasRole('SYSADMIN')")
     @PutMapping("/roles/{id}")
     public ResponseEntity<ApiResponse<Role>> updateRole(
             @PathVariable String id,
@@ -568,13 +657,6 @@ public class PublicApiController {
             throw new IllegalArgumentException("Mã vai trò không hợp lệ.");
         }
         if ("ROLE_SYSADMIN".equals(canonicalId)) {
-            boolean isSysAdmin = hasAnyAuthority(currentUser, "ROLE_SYSADMIN");
-            var existingSysAdminRole = roleRepository.findById("ROLE_SYSADMIN");
-            if (!isSysAdmin) {
-                return existingSysAdminRole
-                        .map(r -> ResponseEntity.ok(ApiResponse.ok("Giữ nguyên quyền SysAdmin mặc định", r)))
-                        .orElseThrow(() -> new AccessDeniedException("Chỉ SysAdmin mới được sửa vai trò ROLE_SYSADMIN."));
-            }
             if (role.getPermissions() != null) {
                 role.getPermissions().put("config_permissions", true);
                 role.getPermissions().put("manage_staff", true);
@@ -599,13 +681,19 @@ public class PublicApiController {
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'view_staff', 'manage_staff', 'config_permissions')")
     @GetMapping("/staff")
-    public ResponseEntity<ApiResponse<List<User>>> getStaff() {
-        List<User> staffOnly = userRepository.findAll().stream()
+    public ResponseEntity<ApiResponse<List<User>>> getStaff(
+            @RequestParam(required = false) Integer page,
+            @RequestParam(required = false) Integer size) {
+        int safePage = page != null ? Math.max(0, page) : 0;
+        int safeSize = size != null ? Math.min(Math.max(1, size), 200) : 500;
+        var pageable = PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAt"));
+        List<User> staffOnly = userRepository.findAll(pageable).getContent().stream()
                 .filter(u -> {
                     boolean isOnlyUser = u.getRoles() != null && !u.getRoles().isEmpty()
                             && u.getRoles().stream().allMatch("ROLE_USER"::equals);
                     return !isOnlyUser && !"ROLE_USER".equals(u.getRoleId());
                 })
+                .map(this::sanitizeStaffForResponse)
                 .toList();
         return ResponseEntity.ok(ApiResponse.ok(staffOnly));
     }
@@ -623,8 +711,8 @@ public class PublicApiController {
             throw new IllegalArgumentException("Vai trò nhân viên không hợp lệ.");
         }
 
-        if ("ROLE_SYSADMIN".equals(mappedRole) && !callerIsSysAdmin) {
-            throw new AccessDeniedException("Chỉ tài khoản SysAdmin mới được phép gán vai trò ROLE_SYSADMIN.");
+        if (("ROLE_SYSADMIN".equals(mappedRole) || "ROLE_ADMIN".equals(mappedRole)) && !callerIsSysAdmin) {
+            throw new AccessDeniedException("Chỉ tài khoản SysAdmin mới được phép gán vai trò ROLE_SYSADMIN hoặc ROLE_ADMIN.");
         }
 
         if (staffReq.getId() != null && !staffReq.getId().isBlank()) {
@@ -633,6 +721,12 @@ public class PublicApiController {
                 User existing = existingOpt.get();
                 if (isSysAdminAccount(existing) && !callerIsSysAdmin) {
                     throw new AccessDeniedException("Bạn không có quyền chỉnh sửa tài khoản SysAdmin.");
+                }
+                if (!callerIsSysAdmin && isAdminOrSysAdminAccount(existing)) {
+                    throw new AccessDeniedException("Chỉ tài khoản SysAdmin mới được chỉnh sửa tài khoản Quản trị viên (Admin).");
+                }
+                if (!callerIsSysAdmin && currentUser != null && existing.getId().equals(currentUser.getId())) {
+                    throw new AccessDeniedException("Bạn không được tự chỉnh sửa vai trò hoặc thông tin phân quyền của chính mình.");
                 }
                 if (isSysAdminAccount(existing) && !"ROLE_SYSADMIN".equals(mappedRole)) {
                     throw new IllegalArgumentException("Không thể hạ cấp vai trò của tài khoản SysAdmin.");
@@ -677,8 +771,13 @@ public class PublicApiController {
                     existing.setStatus(staffReq.getActive() ? "active" : "locked");
                 }
 
+                boolean shouldBumpTokenVersion = !mappedRole.equals(existing.getRoleId());
                 if (staffReq.getPassword() != null && !staffReq.getPassword().isBlank()) {
                     existing.setPassword(passwordEncoder.encode(staffReq.getPassword()));
+                    shouldBumpTokenVersion = true;
+                }
+                if (!existing.isActive() || shouldBumpTokenVersion) {
+                    existing.setTokenVersion(existing.getTokenVersion() + 1);
                 }
                 existing.setUpdatedAt(Instant.now());
                 User saved = userRepository.save(existing);
@@ -689,12 +788,12 @@ public class PublicApiController {
                         saved.getId(),
                         "Cập nhật nhân sự " + saved.getUsername() + " (Vai trò: " + saved.getRoleName() + ")"
                 );
-                return ResponseEntity.ok(ApiResponse.ok("Cập nhật thông tin nhân sự thành công", saved));
+                return ResponseEntity.ok(ApiResponse.ok("Cập nhật thông tin nhân sự thành công", sanitizeStaffForResponse(saved)));
             }
         }
 
         if (staffReq.getPassword() == null || staffReq.getPassword().isBlank()) {
-            throw new IllegalArgumentException("Vui lòng nhập mật khẩu (tối thiểu 6 ký tự) cho nhân viên mới.");
+            throw new IllegalArgumentException("Vui lòng nhập mật khẩu (tối thiểu 8 ký tự) cho nhân viên mới.");
         }
 
         String staffId = (staffReq.getId() != null && !staffReq.getId().isBlank() && !userRepository.existsById(staffReq.getId()))
@@ -748,19 +847,31 @@ public class PublicApiController {
                 saved.getId(),
                 "Thêm nhân sự mới " + saved.getUsername() + " (Vai trò: " + saved.getRoleName() + ")"
         );
-        return ResponseEntity.ok(ApiResponse.ok("Lưu thông tin nhân sự thành công", saved));
+        return ResponseEntity.ok(ApiResponse.ok("Lưu thông tin nhân sự thành công", sanitizeStaffForResponse(saved)));
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'manage_staff')")
     @PatchMapping("/staff/{id}/toggle-status")
-    public ResponseEntity<ApiResponse<User>> toggleStaffStatus(@PathVariable String id) {
+    public ResponseEntity<ApiResponse<User>> toggleStaffStatus(
+            @PathVariable String id,
+            @AuthenticationPrincipal UserPrincipal currentUser) {
         return userRepository.findById(id).map(user -> {
+            boolean callerIsSysAdmin = hasAnyAuthority(currentUser, "ROLE_SYSADMIN");
             if (isSysAdminAccount(user) && user.isActive()) {
                 throw new IllegalArgumentException("Không thể tạm khóa tài khoản SysAdmin.");
+            }
+            if (!callerIsSysAdmin && isAdminOrSysAdminAccount(user)) {
+                throw new AccessDeniedException("Chỉ SysAdmin mới được thay đổi trạng thái tài khoản Admin.");
+            }
+            if (currentUser != null && user.getId().equals(currentUser.getId())) {
+                throw new IllegalArgumentException("Không thể tự khóa tài khoản của chính mình.");
             }
             boolean newActive = !user.isActive();
             user.setActive(newActive);
             user.setStatus(newActive ? "active" : "locked");
+            if (!newActive) {
+                user.setTokenVersion(user.getTokenVersion() + 1);
+            }
             user.setUpdatedAt(Instant.now());
             userRepository.save(user);
             broadcastStaffUpdated(user);
@@ -770,19 +881,28 @@ public class PublicApiController {
                     user.getId(),
                     (newActive ? "Mở khóa tài khoản nhân sự " : "Tạm khóa tài khoản nhân sự ") + user.getUsername()
             );
-            return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái nhân sự thành công", user));
+            return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái nhân sự thành công", sanitizeStaffForResponse(user)));
         }).orElse(ResponseEntity.notFound().build());
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'manage_staff')")
     @DeleteMapping("/staff/{id}")
-    public ResponseEntity<ApiResponse<Void>> deleteStaff(@PathVariable String id) {
+    public ResponseEntity<ApiResponse<Void>> deleteStaff(
+            @PathVariable String id,
+            @AuthenticationPrincipal UserPrincipal currentUser) {
         User target = userRepository.findById(id).orElse(null);
         if (target == null) {
             return ResponseEntity.notFound().build();
         }
+        boolean callerIsSysAdmin = hasAnyAuthority(currentUser, "ROLE_SYSADMIN");
         if (isSysAdminAccount(target)) {
             throw new IllegalArgumentException("Không thể xóa tài khoản quản trị cấp cao SysAdmin.");
+        }
+        if (!callerIsSysAdmin && isAdminOrSysAdminAccount(target)) {
+            throw new AccessDeniedException("Chỉ SysAdmin mới được xóa tài khoản Quản trị viên (Admin).");
+        }
+        if (currentUser != null && target.getId().equals(currentUser.getId())) {
+            throw new IllegalArgumentException("Không thể tự xóa tài khoản của chính mình.");
         }
         userRepository.deleteById(id);
         realtimeNotificationService.broadcast("STAFF_DELETED", Map.of("id", id));
@@ -793,5 +913,40 @@ public class PublicApiController {
                 "Xóa nhân sự " + (target.getUsername() != null ? target.getUsername() : id)
         );
         return ResponseEntity.ok(ApiResponse.ok("Đã xóa nhân viên thành công", null));
+    }
+
+    @PreAuthorize("isAuthenticated()")
+    @PostMapping("/waitlist")
+    public ResponseEntity<ApiResponse<WaitlistEntry>> registerWaitlist(
+            @RequestBody Map<String, String> payload,
+            @AuthenticationPrincipal UserPrincipal currentUser) {
+        WaitlistEntry entry = waitlistService.registerWaitlist(
+                currentUser,
+                payload != null ? payload.get("roomId") : null,
+                payload != null ? payload.get("checkIn") : null,
+                payload != null ? payload.get("checkOut") : null);
+        return ResponseEntity.ok(ApiResponse.ok("Đã đăng ký danh sách chờ thành công", entry));
+    }
+
+    @PreAuthorize("isAuthenticated()")
+    @GetMapping("/waitlist/me")
+    public ResponseEntity<ApiResponse<List<WaitlistEntry>>> getMyWaitlist(
+            @AuthenticationPrincipal UserPrincipal currentUser) {
+        return ResponseEntity.ok(ApiResponse.ok(waitlistService.getMyWaitlist(currentUser.getId())));
+    }
+
+    @PreAuthorize("isAuthenticated()")
+    @DeleteMapping("/waitlist/{id}")
+    public ResponseEntity<ApiResponse<Void>> cancelWaitlist(
+            @PathVariable String id,
+            @AuthenticationPrincipal UserPrincipal currentUser) {
+        waitlistService.cancelWaitlist(id, currentUser);
+        return ResponseEntity.ok(ApiResponse.ok("Đã hủy đăng ký danh sách chờ", null));
+    }
+
+    @PreAuthorize("hasAnyRole('SYSADMIN', 'ADMIN', 'MANAGER')")
+    @GetMapping("/circuit-breaker/status")
+    public ResponseEntity<ApiResponse<HoldCircuitBreakerService.CircuitSnapshot>> getCircuitBreakerStatus() {
+        return ResponseEntity.ok(ApiResponse.ok(holdCircuitBreakerService.getSnapshot()));
     }
 }

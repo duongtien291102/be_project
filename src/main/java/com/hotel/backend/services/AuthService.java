@@ -20,7 +20,9 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 @Service
@@ -39,10 +41,10 @@ public class AuthService {
     public AuthResponse login(LoginRequest request) {
         String input = request.getUsernameOrEmail() != null ? request.getUsernameOrEmail().trim() : "";
 
-        // Tìm kiếm theo username, email, phone hoặc cccd
+        // Tìm kiếm theo username, email, phone hoặc cccd (tránh lỗi 500 nếu dữ liệu cũ bị trùng phone/cccd)
         User user = userRepository.findByUsernameOrEmail(input, input)
-                .or(() -> userRepository.findByPhone(input))
-                .or(() -> userRepository.findByCccd(input))
+                .or(() -> findUniqueMatch(userRepository.findAllByPhone(input)))
+                .or(() -> findUniqueMatch(userRepository.findAllByCccd(input)))
                 .orElseThrow(() -> new BadCredentialsException("Tài khoản hoặc mật khẩu không chính xác"));
 
         if (!user.isActive() || "locked".equalsIgnoreCase(user.getStatus())) {
@@ -63,11 +65,19 @@ public class AuthService {
     public AuthResponse register(RegisterRequest request) {
         String username = request.getUsername().trim();
         String email = request.getEmail().trim();
+        String phone = request.getPhone() != null ? request.getPhone().trim() : null;
+        String cccd = request.getCccd() != null ? request.getCccd().trim() : null;
         if (userRepository.existsByUsername(username)) {
             throw new IllegalArgumentException("Tên đăng nhập đã tồn tại trong hệ thống.");
         }
         if (userRepository.existsByEmail(email)) {
             throw new IllegalArgumentException("Địa chỉ email đã được đăng ký.");
+        }
+        if (phone != null && !phone.isBlank() && userRepository.existsByPhone(phone)) {
+            throw new IllegalArgumentException("Số điện thoại đã được đăng ký bởi tài khoản khác.");
+        }
+        if (cccd != null && !cccd.isBlank() && userRepository.existsByCccd(cccd)) {
+            throw new IllegalArgumentException("Số CCCD đã được đăng ký bởi tài khoản khác.");
         }
 
         String fullName = request.getFullName().trim();
@@ -80,12 +90,12 @@ public class AuthService {
                 .fullName(fullName)
                 .name(fullName)
                 .email(email)
-                .phone(request.getPhone())
+                .phone(phone)
                 .dob(request.getDob())
                 .gender(request.getGender())
                 .nationality(request.getNationality())
                 .address(request.getAddress())
-                .cccd(request.getCccd())
+                .cccd(cccd)
                 .cccdDate(request.getCccdDate())
                 .cccdPlace(request.getCccdPlace())
                 .cccdFront(request.getCccdFront())
@@ -129,12 +139,26 @@ public class AuthService {
             user.setName(profileUpdate.getName().trim());
             user.setFullName(profileUpdate.getName().trim());
         }
-        if (profileUpdate.getPhone() != null) user.setPhone(profileUpdate.getPhone());
+        if (profileUpdate.getPhone() != null) {
+            String nextPhone = profileUpdate.getPhone().trim();
+            if (!nextPhone.isBlank() && userRepository.findAllByPhone(nextPhone).stream()
+                    .anyMatch(other -> !other.getId().equals(user.getId()))) {
+                throw new IllegalArgumentException("Số điện thoại đã được sử dụng bởi tài khoản khác.");
+            }
+            user.setPhone(nextPhone);
+        }
         if (profileUpdate.getDob() != null) user.setDob(profileUpdate.getDob());
         if (profileUpdate.getGender() != null) user.setGender(profileUpdate.getGender());
         if (profileUpdate.getNationality() != null) user.setNationality(profileUpdate.getNationality());
         if (profileUpdate.getAddress() != null) user.setAddress(profileUpdate.getAddress());
-        if (profileUpdate.getCccd() != null) user.setCccd(profileUpdate.getCccd());
+        if (profileUpdate.getCccd() != null) {
+            String nextCccd = profileUpdate.getCccd().trim();
+            if (!nextCccd.isBlank() && userRepository.findAllByCccd(nextCccd).stream()
+                    .anyMatch(other -> !other.getId().equals(user.getId()))) {
+                throw new IllegalArgumentException("Số CCCD đã được sử dụng bởi tài khoản khác.");
+            }
+            user.setCccd(nextCccd);
+        }
         if (profileUpdate.getCccdDate() != null) user.setCccdDate(profileUpdate.getCccdDate());
         if (profileUpdate.getCccdPlace() != null) user.setCccdPlace(profileUpdate.getCccdPlace());
         if (profileUpdate.getCccdFront() != null) user.setCccdFront(profileUpdate.getCccdFront());
@@ -197,5 +221,12 @@ public class AuthService {
         }
 
         return permissions;
+    }
+
+    private Optional<User> findUniqueMatch(List<User> matches) {
+        if (matches == null || matches.size() != 1) {
+            return Optional.empty();
+        }
+        return Optional.of(matches.get(0));
     }
 }

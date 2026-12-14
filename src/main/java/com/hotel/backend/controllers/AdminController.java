@@ -87,8 +87,10 @@ public class AdminController {
      */
     @PreAuthorize("hasAnyRole('SYSADMIN', 'ADMIN')")
     @GetMapping("/users")
-    public ResponseEntity<ApiResponse<List<UserSummaryDto>>> getAllUsers() {
-        return ResponseEntity.ok(ApiResponse.ok(adminService.getAllUsers()));
+    public ResponseEntity<ApiResponse<List<UserSummaryDto>>> getAllUsers(
+            @RequestParam(required = false) Integer page,
+            @RequestParam(required = false) Integer size) {
+        return ResponseEntity.ok(ApiResponse.ok(adminService.getAllUsers(page, size)));
     }
 
     /**

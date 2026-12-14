@@ -18,4 +18,6 @@ public class BookingConflictPayload {
     private List<String> conflictingDates;
     private String nextAvailableDate;
     private List<RoomAvailabilityDto> alternativeRooms;
+    @Builder.Default
+    private boolean waitlistEligible = true;
 }

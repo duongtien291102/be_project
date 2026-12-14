@@ -21,6 +21,8 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class BookingCommandService {
 
+    private static final long MAX_BOOKING_NIGHTS = 90L;
+    private static final double MIN_VIETQR_DEPOSIT_RATE = 0.30;
     private static final DateTimeFormatter CREATED_AT_FORMATTER = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
 
     private static final Map<String, Double> ADDON_FIXED_PRICES = Map.of(
@@ -48,6 +50,10 @@ public class BookingCommandService {
 
         if (!checkOutDate.isAfter(checkInDate)) {
             throw new IllegalArgumentException("Ngày trả phòng phải sau ngày nhận phòng ít nhất 1 đêm.");
+        }
+        long nights = ChronoUnit.DAYS.between(checkInDate, checkOutDate);
+        if (nights > MAX_BOOKING_NIGHTS) {
+            throw new IllegalArgumentException("Thời gian đặt phòng tối đa là " + MAX_BOOKING_NIGHTS + " đêm mỗi đơn.");
         }
 
         if (!isStaff && checkInDate.isBefore(LocalDate.now(RoomAvailabilityService.HOTEL_ZONE))) {
@@ -87,14 +93,28 @@ public class BookingCommandService {
         return (roomPrice * nights) + addonTotal + minibar;
     }
 
+    public double calculateServerDepositAmount(Booking request, double serverTotalAmount, boolean isStaff) {
+        if (serverTotalAmount <= 0) {
+            return 0.0;
+        }
+        double requestedDeposit = (request != null && request.getDepositAmount() != null)
+                ? request.getDepositAmount()
+                : 0.0;
+        if (!isStaff && request != null && "VietQR".equalsIgnoreCase(request.getDepositMethod())) {
+            double minDeposit = Math.round(serverTotalAmount * MIN_VIETQR_DEPOSIT_RATE);
+            double clamped = Math.min(Math.max(minDeposit, requestedDeposit), serverTotalAmount);
+            return clamped;
+        }
+        return Math.min(Math.max(0.0, requestedDeposit), serverTotalAmount);
+    }
+
     public boolean isVietQrHoldBooking(Booking request, Room room, long nights, boolean isStaff) {
         if (isStaff || request == null || !"VietQR".equalsIgnoreCase(request.getDepositMethod())) {
             return false;
         }
         double serverTotalAmount = calculateServerTotalAmount(request, room, nights, false);
-        double requestedDeposit = request.getDepositAmount() != null ? request.getDepositAmount() : 0.0;
-        double clampedDeposit = Math.min(Math.max(0.0, requestedDeposit), serverTotalAmount);
-        return clampedDeposit > 0;
+        double serverDeposit = calculateServerDepositAmount(request, serverTotalAmount, false);
+        return serverDeposit > 0;
     }
 
     public Booking createBookingRecord(
@@ -111,8 +131,7 @@ public class BookingCommandService {
         long nights = ChronoUnit.DAYS.between(dates[0], dates[1]);
         double minibar = (isStaff && request.getMinibar() != null) ? Math.max(0.0, request.getMinibar()) : 0.0;
         double serverTotalAmount = calculateServerTotalAmount(request, room, nights, isStaff);
-        double requestedDeposit = request.getDepositAmount() != null ? request.getDepositAmount() : 0.0;
-        double clampedDeposit = Math.min(Math.max(0.0, requestedDeposit), serverTotalAmount);
+        double clampedDeposit = calculateServerDepositAmount(request, serverTotalAmount, isStaff);
 
         if (!isStaff) {
             if (currentUser != null) {

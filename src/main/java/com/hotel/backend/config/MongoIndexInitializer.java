@@ -1,7 +1,9 @@
 package com.hotel.backend.config;
 
 import com.hotel.backend.models.Booking;
+import com.hotel.backend.models.HoldAttempt;
 import com.hotel.backend.models.RoomNightLock;
+import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.RoomNightLockRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -56,7 +58,40 @@ public class MongoIndexInitializer implements CommandLineRunner {
                 .on("expiresAt", Sort.Direction.ASC)
                 .named("idx_room_night_locks_expires_at"));
 
-        log.info("Ensured MongoDB indexes on room_night_locks (uniq_room_stay_date, bookingId, expiresAt).");
+        indexOps.createIndex(new Index()
+                .on("lockType", Sort.Direction.ASC)
+                .on("userId", Sort.Direction.ASC)
+                .on("expiresAt", Sort.Direction.ASC)
+                .named("idx_room_night_locks_user_hold"));
+
+        indexOps.createIndex(new Index()
+                .on("lockType", Sort.Direction.ASC)
+                .on("clientIp", Sort.Direction.ASC)
+                .on("expiresAt", Sort.Direction.ASC)
+                .named("idx_room_night_locks_ip_hold"));
+
+        IndexOperations attemptIndexOps = mongoTemplate.indexOps(HoldAttempt.class);
+        attemptIndexOps.createIndex(new Index()
+                .on("userId", Sort.Direction.ASC)
+                .on("createdAt", Sort.Direction.DESC)
+                .named("idx_hold_attempts_user_created"));
+        attemptIndexOps.createIndex(new Index()
+                .on("ipAddress", Sort.Direction.ASC)
+                .on("createdAt", Sort.Direction.DESC)
+                .named("idx_hold_attempts_ip_created"));
+
+        IndexOperations waitlistIndexOps = mongoTemplate.indexOps(WaitlistEntry.class);
+        waitlistIndexOps.createIndex(new Index()
+                .on("roomId", Sort.Direction.ASC)
+                .on("status", Sort.Direction.ASC)
+                .on("createdAt", Sort.Direction.ASC)
+                .named("idx_waitlist_room_status_created"));
+        waitlistIndexOps.createIndex(new Index()
+                .on("status", Sort.Direction.ASC)
+                .on("priorityExpiresAt", Sort.Direction.ASC)
+                .named("idx_waitlist_status_priority_expiry"));
+
+        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts and waitlist_entries.");
     }
 
     private void backfillActiveBookingLocks() {

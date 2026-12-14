@@ -80,6 +80,8 @@ public class Booking {
     private String sagaId;
     private String idempotencyKey;
     private Instant holdExpiresAt;
+    @Builder.Default
+    private Integer holdExtensionCount = 0;
     private String cancelReason;
     private Instant cancelledAt;
     private Integer guestCount;

@@ -189,7 +189,11 @@ public class RoomAvailabilityService {
                 .filter(room -> !occupiedRoomIds.contains(room.getId()))
                 .sorted(altComparator)
                 .limit(MAX_ALTERNATIVE_ROOMS)
-                .map(room -> toAvailabilityDto(room, Collections.emptyList(), checkIn, nights, now, false))
+                .map(room -> {
+                    RoomAvailabilityDto dto = toAvailabilityDto(room, Collections.emptyList(), checkIn, nights, now, false);
+                    dto.setCurrentGuest(null);
+                    return dto;
+                })
                 .toList();
 
         List<String> normalizedConflicts = conflictingDates == null
@@ -203,6 +207,7 @@ public class RoomAvailabilityService {
                 .conflictingDates(normalizedConflicts)
                 .nextAvailableDate(nextAvailableDate)
                 .alternativeRooms(alternativeRooms)
+                .waitlistEligible(true)
                 .build();
     }
 
@@ -219,7 +224,7 @@ public class RoomAvailabilityService {
         Instant now = Instant.now();
 
         List<Booking> activeBookings = bookingRepository.findByRoomIdAndStatusIn(
-                roomId, List.of("Đã check-in", "Chờ check-in", "Đang giữ chỗ"));
+                roomId, List.of("Đã check-in", "Chờ check-in", "Đang giữ chỗ", "Chờ xác nhận thanh toán"));
 
         String newStatus;
         String newGuest;

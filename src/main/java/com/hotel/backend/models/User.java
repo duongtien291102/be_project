@@ -87,6 +87,22 @@ public class User {
     @Builder.Default
     private boolean active = true;
 
+    @Builder.Default
+    private long tokenVersion = 0L;
+
+    @Builder.Default
+    private Integer trustScore = 30;
+
+    @Builder.Default
+    private Integer holdExpiredCount24h = 0;
+
+    private Instant holdExpiredWindowStart;
+
+    private Instant holdBannedUntil;
+
+    @Builder.Default
+    private boolean phoneVerified = false;
+
     @CreatedDate
     private Instant createdAt;
 
