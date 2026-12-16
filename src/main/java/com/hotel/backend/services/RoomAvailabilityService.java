@@ -85,6 +85,9 @@ public class RoomAvailabilityService {
         if (checkIn == null || checkOut == null || !checkOut.isAfter(checkIn)) {
             throw new IllegalArgumentException("Ngày trả phòng phải sau ngày nhận phòng ít nhất 1 đêm.");
         }
+        if (checkIn.isBefore(LocalDate.now(HOTEL_ZONE))) {
+            throw new IllegalArgumentException("Ngày nhận phòng không được ở trong quá khứ.");
+        }
 
         int nights = (int) ChronoUnit.DAYS.between(checkIn, checkOut);
         Instant now = Instant.now();

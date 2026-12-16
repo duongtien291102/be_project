@@ -360,7 +360,7 @@ public class PublicApiController {
         Booking saved = bookingSagaOrchestrator.createBookingWithSaga(
                 booking, currentUser, isStaff, idempotencyKey, effectiveSimulateFailure, clientIp, captchaToken);
         String message = "Đang giữ chỗ".equals(saved.getStatus())
-                ? "Đã giữ chỗ phòng tạm thời trong 30 giây, vui lòng hoàn tất thanh toán VietQR"
+                ? "Đã giữ chỗ phòng tạm thời trong 2 phút, vui lòng hoàn tất thanh toán VietQR"
                 : "Đặt phòng thành công";
         return ResponseEntity.ok(ApiResponse.ok(message, saved));
     }

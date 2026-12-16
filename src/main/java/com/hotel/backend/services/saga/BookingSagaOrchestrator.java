@@ -65,6 +65,7 @@ public class BookingSagaOrchestrator {
     private final TurnstileVerificationService turnstileVerificationService;
     private final HoldCircuitBreakerService holdCircuitBreakerService;
     private final WaitlistService waitlistService;
+    private final BookingPriorityQueueService bookingPriorityQueueService;
 
     @Value("${app.booking.hold-ttl-seconds:30}")
     private long holdTtlSeconds;
@@ -211,6 +212,24 @@ public class BookingSagaOrchestrator {
                         bookingId, "CAPTCHA_REQUIRED", "Thiếu hoặc sai mã xác minh Turnstile CAPTCHA", trustScore, now);
                 throw new IllegalArgumentException("Vui lòng hoàn tất xác minh CAPTCHA trước khi giữ chỗ phòng.");
             }
+        }
+
+        double serverTotalAmount = bookingCommandService.calculateServerTotalAmount(request, room, nights, isStaff);
+        BookingPriorityQueueService.QueueDecision queueDecision = bookingPriorityQueueService.awaitTurn(
+                room.getId(),
+                checkInDate,
+                checkOutDate,
+                userId,
+                serverTotalAmount,
+                isStaff);
+        if (!queueDecision.allowed()) {
+            if (isVietQrHold) {
+                recordHoldAttempt(userId, clientIp, room.getId(), checkInDate.toString(), checkOutDate.toString(),
+                        bookingId, "QUEUE_PRIORITY_REJECTED", queueDecision.rejectionMessage(), trustScore, Instant.now());
+            }
+            var payload = roomAvailabilityService.buildConflictPayload(
+                    room.getId(), checkInDate, checkOutDate, queueDecision.conflictDates());
+            throw new BookingConflictException(queueDecision.rejectionMessage(), payload);
         }
 
         Instant holdExpiresAt = isVietQrHold ? now.plusSeconds(effectiveHoldTtl) : null;

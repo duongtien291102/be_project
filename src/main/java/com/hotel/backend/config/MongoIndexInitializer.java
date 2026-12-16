@@ -91,7 +91,13 @@ public class MongoIndexInitializer implements CommandLineRunner {
                 .on("priorityExpiresAt", Sort.Direction.ASC)
                 .named("idx_waitlist_status_priority_expiry"));
 
-        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts and waitlist_entries.");
+        IndexOperations bookingIndexOps = mongoTemplate.indexOps(Booking.class);
+        bookingIndexOps.createIndex(new Index()
+                .on("userId", Sort.Direction.ASC)
+                .on("status", Sort.Direction.ASC)
+                .named("idx_bookings_user_status"));
+
+        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts, waitlist_entries and bookings.");
     }
 
     private void backfillActiveBookingLocks() {
