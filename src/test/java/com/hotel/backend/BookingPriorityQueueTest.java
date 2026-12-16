@@ -282,4 +282,21 @@ class BookingPriorityQueueTest {
         assertThat(resA).isInstanceOf(Booking.class);
         assertThat(resB).isInstanceOf(Booking.class);
     }
+
+    @Test
+    void transitionBookingStatus_rejectsExpiredToCompletedWithIllegalState() {
+        mongoTemplate.save(Booking.builder()
+                .id("TEST-PQ-EXP-1")
+                .roomId(testRoomId)
+                .status("Hết hạn giữ chỗ")
+                .totalAmount(1_000_000.0)
+                .paidAmount(0.0)
+                .remainingAmount(1_000_000.0)
+                .build(), "bookings");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        bookingSagaOrchestrator.transitionBookingStatus("TEST-PQ-EXP-1", "Đã hoàn thành", null, null, true))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Hết hạn giữ chỗ");
+    }
 }

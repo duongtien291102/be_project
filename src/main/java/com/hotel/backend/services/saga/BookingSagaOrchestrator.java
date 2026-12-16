@@ -567,6 +567,27 @@ public class BookingSagaOrchestrator {
             return null;
         }
 
+        String currentStatus = booking.getStatus();
+        if (status == null || status.isBlank()) {
+            throw new IllegalArgumentException("Trạng thái đích không được để trống.");
+        }
+        if ("Đã hủy".equals(currentStatus)
+                || "Hết hạn giữ chỗ".equals(currentStatus)
+                || "Đã hoàn thành".equals(currentStatus)) {
+            throw new IllegalStateException(
+                    "Đơn đặt phòng đang ở trạng thái kết thúc '" + currentStatus + "', không thể chuyển sang '" + status + "'.");
+        }
+        if ("Đã hoàn thành".equals(status) && !"Đã check-in".equals(currentStatus)) {
+            throw new IllegalStateException(
+                    "Chỉ có thể hoàn thành (check-out) đơn đang ở trạng thái 'Đã check-in' (hiện tại: '" + currentStatus + "').");
+        }
+        if ("Đã check-in".equals(status)
+                && !"Chờ check-in".equals(currentStatus)
+                && !"Chờ xác nhận thanh toán".equals(currentStatus)) {
+            throw new IllegalStateException(
+                    "Chỉ có thể check-in đơn đang ở trạng thái 'Chờ check-in' hoặc 'Chờ xác nhận thanh toán' (hiện tại: '" + currentStatus + "').");
+        }
+
         if ("Đã hủy".equals(status)) {
             return cancelBookingWithSaga(bookingId, "Hủy đơn đặt phòng", false);
         }
