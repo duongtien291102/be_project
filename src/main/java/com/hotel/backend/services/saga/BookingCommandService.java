@@ -14,6 +14,7 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.Locale;
 import java.util.Map;
 
 @Slf4j
@@ -21,8 +22,19 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class BookingCommandService {
 
+    public static final String PLAN_PAY_AT_HOTEL = "PAY_AT_HOTEL";
+    public static final String PLAN_DEPOSIT_50 = "DEPOSIT_50";
+    public static final String PLAN_PREPAID_100 = "PREPAID_100";
+    public static final String GUARANTEE_NON_GUARANTEED = "NON_GUARANTEED";
+    public static final String GUARANTEE_GUARANTEED = "GUARANTEED";
+    public static final String METHOD_PAY_AT_HOTEL = "Thanh toán tại khách sạn";
+    public static final String METHOD_VIETQR = "VietQR";
+
     private static final long MAX_BOOKING_NIGHTS = 90L;
     private static final double MIN_VIETQR_DEPOSIT_RATE = 0.30;
+    private static final double DEPOSIT_50_RATE = 0.50;
+    private static final String ONLINE_DEPOSIT_VIETQR_ONLY_ERROR =
+            "Đặt phòng trực tuyến có đặt cọc hiện chỉ hỗ trợ thanh toán qua VietQR. Vui lòng chọn VietQR hoặc chọn Thanh toán tại khách sạn (0% cọc).";
     private static final DateTimeFormatter CREATED_AT_FORMATTER = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
 
     private static final Map<String, Double> ADDON_FIXED_PRICES = Map.of(
@@ -93,25 +105,114 @@ public class BookingCommandService {
         return (roomPrice * nights) + addonTotal + minibar;
     }
 
+    private String normalizeExplicitPaymentPlan(Booking request) {
+        if (request == null || request.getPaymentPlan() == null || request.getPaymentPlan().isBlank()) {
+            return null;
+        }
+        String normalized = request.getPaymentPlan().trim().toUpperCase(Locale.ROOT);
+        if (PLAN_PAY_AT_HOTEL.equals(normalized)
+                || PLAN_DEPOSIT_50.equals(normalized)
+                || PLAN_PREPAID_100.equals(normalized)) {
+            return normalized;
+        }
+        throw new IllegalArgumentException("Gói thanh toán không hợp lệ: " + request.getPaymentPlan());
+    }
+
+    private void validateOnlineDepositMethod(Booking request) {
+        String method = (request != null && request.getDepositMethod() != null)
+                ? request.getDepositMethod().trim()
+                : "";
+        if (!METHOD_VIETQR.equalsIgnoreCase(method)) {
+            throw new IllegalArgumentException(ONLINE_DEPOSIT_VIETQR_ONLY_ERROR);
+        }
+    }
+
+    public boolean isPayAtHotelBooking(Booking request, boolean isStaff) {
+        if (request == null) {
+            return false;
+        }
+        String explicitPlan = normalizeExplicitPaymentPlan(request);
+        if (PLAN_PAY_AT_HOTEL.equals(explicitPlan)) {
+            return true;
+        }
+        if (PLAN_DEPOSIT_50.equals(explicitPlan) || PLAN_PREPAID_100.equals(explicitPlan)) {
+            return false;
+        }
+
+        String method = request.getDepositMethod() != null ? request.getDepositMethod().trim() : "";
+        double requestedDeposit = request.getDepositAmount() != null ? request.getDepositAmount() : 0.0;
+
+        if (!isStaff) {
+            if (METHOD_PAY_AT_HOTEL.equalsIgnoreCase(method)) {
+                return true;
+            }
+            if ("Tiền mặt".equalsIgnoreCase(method) && requestedDeposit <= 0.0) {
+                return true;
+            }
+            return method.isEmpty() && requestedDeposit <= 0.0;
+        }
+
+        double requestedPaid = request.getPaidAmount() != null ? request.getPaidAmount() : 0.0;
+        return requestedDeposit <= 0.0 && requestedPaid <= 0.0;
+    }
+
+    public String resolvePaymentPlan(Booking request, boolean isStaff) {
+        if (request == null || isPayAtHotelBooking(request, isStaff)) {
+            return PLAN_PAY_AT_HOTEL;
+        }
+        String explicitPlan = normalizeExplicitPaymentPlan(request);
+        if (explicitPlan != null) {
+            return explicitPlan;
+        }
+        double requestedDeposit = request.getDepositAmount() != null ? request.getDepositAmount() : 0.0;
+        double requestedPaid = request.getPaidAmount() != null ? request.getPaidAmount() : 0.0;
+        double upfront = isStaff ? Math.max(requestedDeposit, requestedPaid) : requestedDeposit;
+        if (request.getTotalAmount() != null
+                && request.getTotalAmount() > 0.0
+                && upfront >= request.getTotalAmount()) {
+            return PLAN_PREPAID_100;
+        }
+        return PLAN_DEPOSIT_50;
+    }
+
     public double calculateServerDepositAmount(Booking request, double serverTotalAmount, boolean isStaff) {
-        if (serverTotalAmount <= 0) {
+        if (request == null) {
             return 0.0;
         }
-        double requestedDeposit = (request != null && request.getDepositAmount() != null)
-                ? request.getDepositAmount()
-                : 0.0;
-        if (!isStaff && request != null && "VietQR".equalsIgnoreCase(request.getDepositMethod())) {
-            double minDeposit = Math.round(serverTotalAmount * MIN_VIETQR_DEPOSIT_RATE);
-            double clamped = Math.min(Math.max(minDeposit, requestedDeposit), serverTotalAmount);
-            return clamped;
+        double requestedDeposit = request.getDepositAmount() != null ? request.getDepositAmount() : 0.0;
+        if (!isStaff) {
+            if (isPayAtHotelBooking(request, false)) {
+                return 0.0;
+            }
+            validateOnlineDepositMethod(request);
+            if (serverTotalAmount <= 0) {
+                return 0.0;
+            }
+            String explicitPlan = normalizeExplicitPaymentPlan(request);
+            double minDeposit;
+            if (PLAN_PREPAID_100.equals(explicitPlan)) {
+                minDeposit = serverTotalAmount;
+            } else if (PLAN_DEPOSIT_50.equals(explicitPlan)) {
+                minDeposit = Math.round(serverTotalAmount * DEPOSIT_50_RATE);
+            } else {
+                minDeposit = Math.round(serverTotalAmount * MIN_VIETQR_DEPOSIT_RATE);
+            }
+            return Math.min(Math.max(minDeposit, requestedDeposit), serverTotalAmount);
+        }
+        if (serverTotalAmount <= 0) {
+            return 0.0;
         }
         return Math.min(Math.max(0.0, requestedDeposit), serverTotalAmount);
     }
 
     public boolean isVietQrHoldBooking(Booking request, Room room, long nights, boolean isStaff) {
-        if (isStaff || request == null || !"VietQR".equalsIgnoreCase(request.getDepositMethod())) {
+        if (isStaff || request == null) {
             return false;
         }
+        if (isPayAtHotelBooking(request, false)) {
+            return false;
+        }
+        validateOnlineDepositMethod(request);
         double serverTotalAmount = calculateServerTotalAmount(request, room, nights, false);
         double serverDeposit = calculateServerDepositAmount(request, serverTotalAmount, false);
         return serverDeposit > 0;
@@ -131,32 +232,8 @@ public class BookingCommandService {
         long nights = ChronoUnit.DAYS.between(dates[0], dates[1]);
         double minibar = (isStaff && request.getMinibar() != null) ? Math.max(0.0, request.getMinibar()) : 0.0;
         double serverTotalAmount = calculateServerTotalAmount(request, room, nights, isStaff);
+        boolean payAtHotel = isPayAtHotelBooking(request, isStaff);
         double clampedDeposit = calculateServerDepositAmount(request, serverTotalAmount, isStaff);
-
-        if (!isStaff) {
-            if (currentUser != null) {
-                request.setUserId(currentUser.getId());
-                request.setUsername(currentUser.getUsername());
-            }
-            if ("VietQR".equalsIgnoreCase(request.getDepositMethod()) && clampedDeposit > 0) {
-                request.setStatus("Đang giữ chỗ");
-                request.setHoldExpiresAt(holdExpiresAt);
-            } else {
-                request.setStatus("Chờ check-in");
-                request.setHoldExpiresAt(null);
-            }
-            request.setPaidAmount(0.0);
-            request.setRemainingAmount(serverTotalAmount);
-        } else {
-            double requestedPaid = request.getPaidAmount() != null ? request.getPaidAmount() : 0.0;
-            double clampedPaid = Math.min(Math.max(0.0, requestedPaid), serverTotalAmount);
-            request.setPaidAmount(clampedPaid);
-            request.setRemainingAmount(Math.max(0.0, serverTotalAmount - clampedPaid));
-            if (request.getStatus() == null || request.getStatus().isBlank()) {
-                request.setStatus("Chờ check-in");
-            }
-            request.setHoldExpiresAt(null);
-        }
 
         request.setCheckIn(dates[0].toString());
         request.setCheckOut(dates[1].toString());
@@ -174,6 +251,46 @@ public class BookingCommandService {
         }
         if (request.getCreatedAt() == null || request.getCreatedAt().isBlank()) {
             request.setCreatedAt(now.atZone(RoomAvailabilityService.HOTEL_ZONE).format(CREATED_AT_FORMATTER));
+        }
+
+        if (!isStaff) {
+            if (currentUser != null) {
+                request.setUserId(currentUser.getId());
+                request.setUsername(currentUser.getUsername());
+            }
+            if (!payAtHotel && clampedDeposit > 0) {
+                request.setPaymentPlan(resolvePaymentPlan(request, false));
+                request.setDepositMethod(METHOD_VIETQR);
+                request.setGuaranteeType(GUARANTEE_GUARANTEED);
+                request.setStatus("Đang giữ chỗ");
+                request.setHoldExpiresAt(holdExpiresAt);
+            } else {
+                request.setDepositAmount(0.0);
+                request.setDepositMethod(METHOD_PAY_AT_HOTEL);
+                request.setPaymentPlan(PLAN_PAY_AT_HOTEL);
+                request.setGuaranteeType(GUARANTEE_NON_GUARANTEED);
+                request.setStatus("Chờ check-in");
+                request.setHoldExpiresAt(null);
+            }
+            request.setPaidAmount(0.0);
+            request.setRemainingAmount(serverTotalAmount);
+        } else {
+            double requestedPaid = request.getPaidAmount() != null ? request.getPaidAmount() : 0.0;
+            double clampedPaid = Math.min(Math.max(0.0, requestedPaid), serverTotalAmount);
+            request.setPaidAmount(clampedPaid);
+            request.setRemainingAmount(Math.max(0.0, serverTotalAmount - clampedPaid));
+            if (request.getStatus() == null || request.getStatus().isBlank()) {
+                request.setStatus("Chờ check-in");
+            }
+            request.setHoldExpiresAt(null);
+            request.setPaymentPlan(resolvePaymentPlan(request, true));
+            if (request.getGuaranteeType() == null || request.getGuaranteeType().isBlank()) {
+                request.setGuaranteeType(
+                        Math.max(clampedDeposit, clampedPaid) > 0.0
+                                ? GUARANTEE_GUARANTEED
+                                : GUARANTEE_NON_GUARANTEED
+                );
+            }
         }
 
         return bookingRepository.save(request);

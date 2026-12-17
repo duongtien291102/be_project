@@ -66,6 +66,8 @@ public class Booking {
     private Double depositAmount;
 
     private String depositMethod;
+    private String paymentPlan; // "PAY_AT_HOTEL", "DEPOSIT_50", "PREPAID_100"
+    private String guaranteeType; // "NON_GUARANTEED", "GUARANTEED"
 
     @PositiveOrZero(message = "Số tiền đã thanh toán không được âm")
     private Double paidAmount;
@@ -73,7 +75,7 @@ public class Booking {
     @PositiveOrZero(message = "Số tiền còn lại không được âm")
     private Double remainingAmount;
 
-    private String status; // "Đang giữ chỗ", "Chờ check-in", "Đã check-in", "Đã hoàn thành", "Đã hủy", "Hết hạn giữ chỗ"
+    private String status; // "Đang giữ chỗ", "Chờ xác nhận thanh toán", "Chờ check-in", "Đã check-in", "Đã hoàn thành", "Đã hủy", "Hết hạn giữ chỗ"
     private String createdAt;
     private Instant createdAtInstant;
 
