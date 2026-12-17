@@ -1,6 +1,7 @@
 package com.hotel.backend.services.saga;
 
 import com.hotel.backend.config.UserPrincipal;
+import com.hotel.backend.dto.BookingConflictPayload;
 import com.hotel.backend.exception.BookingConflictException;
 import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.BookingSaga;
@@ -49,6 +50,7 @@ public class BookingSagaOrchestrator {
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final int MAX_CONCURRENT_HELD_NIGHTS_PER_IP = 10;
     private static final int MAX_HOURLY_ATTEMPTS_PER_IP = 20;
+    private static final int MAX_ACTIVE_NON_GUARANTEED_BOOKINGS_PER_USER = 2;
 
     private final RoomRepository roomRepository;
     private final BookingRepository bookingRepository;
@@ -100,8 +102,10 @@ public class BookingSagaOrchestrator {
             }
         }
 
-        Room room = roomRepository.findById(request.getRoomId())
-                .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy phòng với mã: " + request.getRoomId()));
+        Room room = roomAvailabilityService.recomputeTodayRoomStatus(request.getRoomId(), false);
+        if (room == null) {
+            throw new IllegalArgumentException("Không tìm thấy phòng với mã: " + request.getRoomId());
+        }
         if ("Bảo trì".equalsIgnoreCase(room.getStatus())) {
             throw new IllegalArgumentException("Phòng " + room.getId() + " hiện đang bảo trì, không thể đặt.");
         }
@@ -110,6 +114,24 @@ public class BookingSagaOrchestrator {
         LocalDate checkInDate = dates[0];
         LocalDate checkOutDate = dates[1];
         bookingCommandService.validateGuestCount(request, room);
+
+        if (roomAvailabilityService.rangeIncludesToday(checkInDate, checkOutDate)) {
+            String todayIso = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE).toString();
+            if ("Đang thuê".equalsIgnoreCase(room.getStatus())) {
+                BookingConflictPayload payload = roomAvailabilityService.buildConflictPayload(
+                        room.getId(), checkInDate, checkOutDate, List.of(todayIso));
+                throw new BookingConflictException(
+                        "Phòng " + room.getId() + " hiện đang có khách lưu trú hôm nay, vui lòng chọn ngày khác hoặc phòng khác.",
+                        payload);
+            }
+            if ("Đang dọn".equalsIgnoreCase(room.getStatus())) {
+                BookingConflictPayload payload = roomAvailabilityService.buildConflictPayload(
+                        room.getId(), checkInDate, checkOutDate, List.of(todayIso));
+                throw new BookingConflictException(
+                        "Phòng " + room.getId() + " hiện đang được dọn dẹp hôm nay, vui lòng chọn ngày khác hoặc phòng khác.",
+                        payload);
+            }
+        }
 
         long nights = ChronoUnit.DAYS.between(checkInDate, checkOutDate);
         String sagaId = generateUniqueId("SAGA-", bookingSagaRepository::existsById);
@@ -211,6 +233,37 @@ public class BookingSagaOrchestrator {
                 recordHoldAttempt(userId, clientIp, room.getId(), checkInDate.toString(), checkOutDate.toString(),
                         bookingId, "CAPTCHA_REQUIRED", "Thiếu hoặc sai mã xác minh Turnstile CAPTCHA", trustScore, now);
                 throw new IllegalArgumentException("Vui lòng hoàn tất xác minh CAPTCHA trước khi giữ chỗ phòng.");
+            }
+        } else if (!isStaff) {
+            User userEntity = (userId != null && !userId.isBlank())
+                    ? userRepository.findById(userId).orElse(null)
+                    : null;
+            trustScore = userEntity != null ? trustScoreService.resolveAndRefreshTrustScore(userId) : 30;
+
+            if (userEntity != null && userEntity.getHoldBannedUntil() != null
+                    && userEntity.getHoldBannedUntil().isAfter(now)) {
+                throw new IllegalArgumentException(
+                        "Tài khoản của bạn đang bị tạm hạn chế đặt phòng do nhiều lần hết hạn giữ chỗ. Vui lòng thử lại sau.");
+            }
+
+            if (userId != null && !userId.isBlank()) {
+                long activeNonGuaranteedCount = bookingRepository.findByUserIdAndStatus(userId, "Chờ check-in").stream()
+                        .filter(this::isNonGuaranteedBooking)
+                        .count();
+                if (activeNonGuaranteedCount >= MAX_ACTIVE_NON_GUARANTEED_BOOKINGS_PER_USER) {
+                    throw new IllegalArgumentException(
+                            "Bạn đã có tối đa 2 đơn đặt phòng không cọc đang chờ check-in. Vui lòng hoàn tất hoặc chọn đặt cọc VietQR để đặt thêm.");
+                }
+            }
+
+            boolean isNewAccount = userEntity == null
+                    || userEntity.getCreatedAt() == null
+                    || userEntity.getCreatedAt().isAfter(now.minus(24, ChronoUnit.HOURS));
+            boolean captchaNeeded = trustScore < 30 || isNewAccount;
+            if (turnstileVerificationService.isEnabled()
+                    && captchaNeeded
+                    && !turnstileVerificationService.verifyToken(captchaToken, clientIp)) {
+                throw new IllegalArgumentException("Vui lòng hoàn tất xác minh CAPTCHA trước khi đặt phòng.");
             }
         }
 
@@ -444,12 +497,12 @@ public class BookingSagaOrchestrator {
                 booking.setStatus("Chờ check-in");
                 booking.setHoldExpiresAt(null);
             } else {
-                Instant extendedExpiry = Instant.now().plus(10, ChronoUnit.MINUTES);
+                Instant extendedExpiry = Instant.now().plus(60, ChronoUnit.MINUTES);
                 recordStep(saga, "EXTEND_HOLD_LOCK", "FORWARD", "STARTED",
-                        "Gia hạn giữ chỗ HOLD thêm 10 phút chờ nhân viên xác nhận giao dịch VietQR");
+                        "Gia hạn giữ chỗ HOLD thêm 60 phút chờ nhân viên xác nhận giao dịch VietQR");
                 inventoryLockService.extendHoldExpiry(bookingId, extendedExpiry);
                 recordStep(saga, "EXTEND_HOLD_LOCK", "FORWARD", "COMPLETED",
-                        "Đã gia hạn HOLD đến " + extendedExpiry);
+                        "Đã gia hạn HOLD thêm 60 phút đến " + extendedExpiry);
 
                 recordStep(saga, "UPDATE_BOOKING_STATUS", "FORWARD", "STARTED",
                         "Chuyển đơn đặt phòng sang trạng thái Chờ xác nhận thanh toán");
@@ -903,6 +956,19 @@ public class BookingSagaOrchestrator {
             }
         }
         return prefix + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+    }
+
+    private boolean isNonGuaranteedBooking(Booking booking) {
+        if (booking == null) {
+            return false;
+        }
+        if (BookingCommandService.GUARANTEE_NON_GUARANTEED.equalsIgnoreCase(booking.getGuaranteeType())) {
+            return true;
+        }
+        if (BookingCommandService.GUARANTEE_GUARANTEED.equalsIgnoreCase(booking.getGuaranteeType())) {
+            return false;
+        }
+        return booking.getDepositAmount() == null || booking.getDepositAmount() <= 0.0;
     }
 
     private void recordHoldAttempt(

@@ -3,6 +3,7 @@ package com.hotel.backend;
 import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.BookingConflictPayload;
 import com.hotel.backend.dto.RoomAvailabilityDto;
+import com.hotel.backend.dto.RoomCalendarDto;
 import com.hotel.backend.exception.BookingConflictException;
 import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.BookingSaga;
@@ -21,6 +22,7 @@ import com.hotel.backend.repositories.TransactionRepository;
 import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.repositories.WaitlistRepository;
 import com.hotel.backend.services.HoldCircuitBreakerService;
+import com.hotel.backend.services.RoomAvailabilityService;
 import com.hotel.backend.services.TrustScoreService;
 import com.hotel.backend.services.WaitlistService;
 import com.hotel.backend.services.saga.BookingHoldExpiryScheduler;
@@ -36,6 +38,8 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -96,6 +100,9 @@ class BookingDateRangeAndSagaTest {
 
     @Autowired
     private TransactionRepository transactionRepository;
+
+    @Autowired
+    private RoomAvailabilityService roomAvailabilityService;
 
     @Autowired
     private MongoTemplate mongoTemplate;
@@ -632,7 +639,7 @@ class BookingDateRangeAndSagaTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("thấp hơn tiền cọc");
 
-        // Valid deposit amount succeeds once, extends HOLD by ~10 min (not CONFIRMED)
+        // Valid deposit amount succeeds once, extends HOLD by ~60 min (not CONFIRMED)
         com.hotel.backend.models.Transaction validTx = com.hotel.backend.models.Transaction.builder()
                 .amount(1_200_000.0)
                 .build();
@@ -640,6 +647,7 @@ class BookingDateRangeAndSagaTest {
         Booking updated = (Booking) result.get("booking");
         assertThat(updated.getStatus()).isEqualTo("Chờ xác nhận thanh toán");
         assertThat(updated.getHoldExtensionCount()).isEqualTo(1);
+        assertThat(updated.getHoldExpiresAt()).isAfter(Instant.now().plus(55, ChronoUnit.MINUTES));
         assertThat(roomNightLockRepository.findByBookingId(created.getId()))
                 .hasSize(2)
                 .extracting(RoomNightLock::getLockType)
@@ -809,6 +817,402 @@ class BookingDateRangeAndSagaTest {
             holdCircuitBreakerService.setTestOverrideState(null);
             mongoTemplate.remove(Query.query(Criteria.where("roomId").is("TEST-RM-901")), WaitlistEntry.class);
             mongoTemplate.remove(Query.query(Criteria.where("roomId").is("TEST-RM-901")), HoldAttempt.class);
+        }
+    }
+
+    @Test
+    void testReconcileRoomStatus_ClearsStaleReservedAndReflectsTodayBooking() {
+        Instant now = Instant.now();
+        LocalDate today = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE);
+
+        Room staleRoom = Room.builder()
+                .id("TEST-RM-601")
+                .name("Test Reconcile Suite")
+                .type("Suite")
+                .price(2_200_000.0)
+                .status("Đã đặt")
+                .currentGuest("STALE GUEST")
+                .maxGuests(3)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        roomRepository.save(staleRoom);
+
+        Room reconciledEmpty = roomAvailabilityService.recomputeTodayRoomStatus("TEST-RM-601", false);
+        assertThat(reconciledEmpty.getStatus()).isEqualTo("Trống");
+        assertThat(reconciledEmpty.getCurrentGuest()).isNull();
+
+        Booking todayBooking = bookingSagaOrchestrator.createBookingWithSaga(
+                buildBookingRequest("TEST-BK-RECON-1", "TEST-RM-601",
+                        today.toString(), today.plusDays(2).toString(),
+                        "TODAY GUEST", 0.0, "Tiền mặt"),
+                buildTestCustomer("RECON"),
+                false,
+                null,
+                false
+        );
+        trackedBookingIds.add(todayBooking.getId());
+
+        Room afterBooking = roomRepository.findById("TEST-RM-601").orElseThrow();
+        assertThat(afterBooking.getStatus()).isEqualTo("Đã đặt");
+        assertThat(afterBooking.getCurrentGuest()).isEqualTo("TODAY GUEST");
+
+        afterBooking.setStatus("Đang dọn");
+        afterBooking.setCurrentGuest(null);
+        roomRepository.save(afterBooking);
+
+        Room whileCleaning = roomAvailabilityService.recomputeTodayRoomStatus("TEST-RM-601", false);
+        assertThat(whileCleaning.getStatus()).isEqualTo("Đang dọn");
+        assertThat(whileCleaning.getCurrentGuest()).isNull();
+
+        whileCleaning.setStatus("Trống");
+        roomRepository.save(whileCleaning);
+
+        Room afterCleaningDone = roomAvailabilityService.recomputeTodayRoomStatus("TEST-RM-601", false);
+        assertThat(afterCleaningDone.getStatus()).isEqualTo("Đã đặt");
+        assertThat(afterCleaningDone.getCurrentGuest()).isEqualTo("TODAY GUEST");
+    }
+
+    @Test
+    void testPhysicalStatusAvailability_OccupiedAndCleaningBlockTodayButAllowFutureDates() {
+        Instant now = Instant.now();
+        LocalDate today = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE);
+
+        Room occupiedRoom = Room.builder()
+                .id("TEST-RM-701")
+                .name("Test Occupied Suite")
+                .type("Suite")
+                .price(2_500_000.0)
+                .status("Đang thuê")
+                .currentGuest("OCCUPIED GUEST")
+                .maxGuests(3)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        roomRepository.save(occupiedRoom);
+
+        // Checked-in booking whose original checkout date is today (no lock for tonight, yet guest has not checked out)
+        Booking checkedInBooking = Booking.builder()
+                .id("TEST-BK-OCC-1")
+                .roomId("TEST-RM-701")
+                .roomName("Test Occupied Suite")
+                .customerName("OCCUPIED GUEST")
+                .phone("0900000002")
+                .checkIn(today.minusDays(2).toString())
+                .checkOut(today.toString())
+                .nights(2)
+                .status("Đã check-in")
+                .totalAmount(5_000_000.0)
+                .paidAmount(2_500_000.0)
+                .remainingAmount(2_500_000.0)
+                .createdAtInstant(now)
+                .build();
+        trackedBookingIds.add(checkedInBooking.getId());
+        bookingRepository.save(checkedInBooking);
+
+        Room cleaningRoom = Room.builder()
+                .id("TEST-RM-702")
+                .name("Test Cleaning Suite")
+                .type("Suite")
+                .price(2_500_000.0)
+                .status("Đang dọn")
+                .currentGuest(null)
+                .maxGuests(3)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        roomRepository.save(cleaningRoom);
+
+        List<RoomAvailabilityDto> todayAvailability = roomAvailabilityService.searchAvailability(
+                today, today.plusDays(1), "Suite", null);
+
+        RoomAvailabilityDto occDto = todayAvailability.stream()
+                .filter(r -> "TEST-RM-701".equals(r.getId()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(occDto.getStatus()).isEqualTo("Đang thuê");
+        assertThat(occDto.isAvailableForRange()).isFalse();
+        assertThat(occDto.getAvailabilityState()).isEqualTo("OCCUPIED");
+        assertThat(occDto.getConflictRanges()).isNotEmpty();
+
+        RoomAvailabilityDto clnDto = todayAvailability.stream()
+                .filter(r -> "TEST-RM-702".equals(r.getId()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(clnDto.getStatus()).isEqualTo("Đang dọn");
+        assertThat(clnDto.isAvailableForRange()).isFalse();
+        assertThat(clnDto.getAvailabilityState()).isEqualTo("CLEANING");
+        assertThat(clnDto.getConflictRanges()).isNotEmpty();
+
+        RoomCalendarDto occCalendar = roomAvailabilityService.getRoomCalendar(
+                "TEST-RM-701", today, today.plusDays(10));
+        assertThat(occCalendar.getBookedDates()).contains(today.toString());
+
+        RoomCalendarDto clnCalendar = roomAvailabilityService.getRoomCalendar(
+                "TEST-RM-702", today, today.plusDays(10));
+        assertThat(clnCalendar.getBookedDates()).contains(today.toString());
+
+        Booking occBookingReq = buildBookingRequest(
+                "TEST-BK-TRY-OCC", "TEST-RM-701",
+                today.toString(), today.plusDays(1).toString(),
+                "NEW GUEST 1", 0.0, "Tiền mặt");
+        UserPrincipal customer1 = buildTestCustomer("OCC1");
+        assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                occBookingReq, customer1, false, null, false))
+                .isInstanceOf(BookingConflictException.class)
+                .satisfies(t -> {
+                    BookingConflictException ex = (BookingConflictException) t;
+                    assertThat(ex.getConflictPayload().getConflictingDates()).contains(today.toString());
+                });
+
+        Booking clnBookingReq = buildBookingRequest(
+                "TEST-BK-TRY-CLN", "TEST-RM-702",
+                today.toString(), today.plusDays(1).toString(),
+                "NEW GUEST 2", 0.0, "Tiền mặt");
+        UserPrincipal customer2 = buildTestCustomer("CLN1");
+        assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                clnBookingReq, customer2, false, null, false))
+                .isInstanceOf(BookingConflictException.class)
+                .satisfies(t -> {
+                    BookingConflictException ex = (BookingConflictException) t;
+                    assertThat(ex.getConflictPayload().getConflictingDates()).contains(today.toString());
+                });
+
+        List<RoomAvailabilityDto> futureAvailability = roomAvailabilityService.searchAvailability(
+                today.plusDays(5), today.plusDays(7), "Suite", null);
+
+        RoomAvailabilityDto futureOccDto = futureAvailability.stream()
+                .filter(r -> "TEST-RM-701".equals(r.getId()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(futureOccDto.isAvailableForRange()).isTrue();
+        assertThat(futureOccDto.getAvailabilityState()).isEqualTo("AVAILABLE");
+
+        RoomAvailabilityDto futureClnDto = futureAvailability.stream()
+                .filter(r -> "TEST-RM-702".equals(r.getId()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(futureClnDto.isAvailableForRange()).isTrue();
+        assertThat(futureClnDto.getAvailabilityState()).isEqualTo("AVAILABLE");
+    }
+
+    @Test
+    void testPayAtHotelOnlineBooking_CreatesConfirmedNonGuaranteedBooking() {
+        saveTestRoom("TEST-RM-1001", "Test Suite 1001", "Suite", 2_000_000.0);
+
+        Booking req = buildBookingRequest(
+                "TEST-BK-PAH-1",
+                "TEST-RM-1001",
+                "2027-10-01",
+                "2027-10-03",
+                "TEST Pay At Hotel Guest",
+                0.0,
+                "Thanh toán tại khách sạn"
+        );
+        req.setPaymentPlan("PAY_AT_HOTEL");
+
+        Booking created = bookingSagaOrchestrator.createBookingWithSaga(
+                req,
+                buildTestCustomer("PAH1"),
+                false,
+                null,
+                false
+        );
+        trackedBookingIds.add(created.getId());
+
+        assertThat(created.getStatus()).isEqualTo("Chờ check-in");
+        assertThat(created.getDepositAmount()).isEqualTo(0.0);
+        assertThat(created.getPaymentPlan()).isEqualTo("PAY_AT_HOTEL");
+        assertThat(created.getGuaranteeType()).isEqualTo("NON_GUARANTEED");
+        assertThat(created.getHoldExpiresAt()).isNull();
+        assertThat(roomNightLockRepository.findByBookingId(created.getId()))
+                .hasSize(2)
+                .extracting(RoomNightLock::getLockType)
+                .containsOnly("CONFIRMED");
+    }
+
+    @Test
+    void testNonGuaranteedAntiSpam_LimitsTwoPendingCheckInBookingsAndBlocksBannedUser() {
+        saveTestRoom("TEST-RM-1002", "Test Suite 1002", "Suite", 2_000_000.0);
+        UserPrincipal repeatGuest = buildTestCustomer("NGB-LIMIT");
+
+        Booking firstReq = buildBookingRequest(
+                "TEST-BK-NGB-1", "TEST-RM-1002", "2027-10-10", "2027-10-12",
+                "TEST Repeat Non-Guaranteed Guest", 0.0, "Thanh toán tại khách sạn");
+        firstReq.setPaymentPlan("PAY_AT_HOTEL");
+        Booking first = bookingSagaOrchestrator.createBookingWithSaga(firstReq, repeatGuest, false, null, false);
+        trackedBookingIds.add(first.getId());
+        assertThat(first.getStatus()).isEqualTo("Chờ check-in");
+
+        Booking secondReq = buildBookingRequest(
+                "TEST-BK-NGB-2", "TEST-RM-1002", "2027-10-13", "2027-10-15",
+                "TEST Repeat Non-Guaranteed Guest", 0.0, "Thanh toán tại khách sạn");
+        secondReq.setPaymentPlan("PAY_AT_HOTEL");
+        Booking second = bookingSagaOrchestrator.createBookingWithSaga(secondReq, repeatGuest, false, null, false);
+        trackedBookingIds.add(second.getId());
+        assertThat(second.getStatus()).isEqualTo("Chờ check-in");
+
+        Booking thirdReq = buildBookingRequest(
+                "TEST-BK-NGB-3", "TEST-RM-1002", "2027-10-16", "2027-10-18",
+                "TEST Repeat Non-Guaranteed Guest", 0.0, "Thanh toán tại khách sạn");
+        thirdReq.setPaymentPlan("PAY_AT_HOTEL");
+        assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                thirdReq, repeatGuest, false, null, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Bạn đã có tối đa 2 đơn đặt phòng không cọc đang chờ check-in");
+
+        String bannedUserId = "TEST-USER-NGB-BAN-" + UUID.randomUUID().toString().substring(0, 8);
+        User bannedUser = User.builder()
+                .id(bannedUserId)
+                .username(bannedUserId.toLowerCase())
+                .password("encoded")
+                .fullName("TEST Banned Non-Guaranteed User")
+                .email(bannedUserId.toLowerCase() + "@test.local")
+                .roleId("ROLE_USER")
+                .roles(Set.of("ROLE_USER"))
+                .active(true)
+                .trustScore(20)
+                .holdExpiredCount24h(3)
+                .holdExpiredWindowStart(Instant.now())
+                .holdBannedUntil(Instant.now().plus(20, ChronoUnit.MINUTES))
+                .createdAt(Instant.now().minus(10, ChronoUnit.DAYS))
+                .build();
+        userRepository.save(bannedUser);
+
+        try {
+            UserPrincipal bannedPrincipal = UserPrincipal.create(bannedUser);
+            Booking bannedReq = buildBookingRequest(
+                    "TEST-BK-NGB-BAN", "TEST-RM-1002", "2027-10-20", "2027-10-22",
+                    "TEST Banned Guest", 0.0, "Thanh toán tại khách sạn");
+            bannedReq.setPaymentPlan("PAY_AT_HOTEL");
+            assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                    bannedReq, bannedPrincipal, false, null, false))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("tạm hạn chế");
+        } finally {
+            userRepository.deleteById(bannedUserId);
+            trustScoreService.invalidateCache(bannedUserId);
+        }
+    }
+
+    @Test
+    void testOnlineDepositBooking_RejectsNonVietQrMethods() {
+        saveTestRoom("TEST-RM-1003", "Test Suite 1003", "Suite", 2_000_000.0);
+        UserPrincipal customer = buildTestCustomer("NON-VIETQR");
+
+        Booking cashWithDeposit = buildBookingRequest(
+                "TEST-BK-CASH-DEP", "TEST-RM-1003", "2027-11-01", "2027-11-03",
+                "TEST Cash Deposit Guest", 1_000_000.0, "Tiền mặt");
+        assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                cashWithDeposit, customer, false, null, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("VietQR");
+
+        Booking cardWithPlan = buildBookingRequest(
+                "TEST-BK-CARD-DEP", "TEST-RM-1003", "2027-11-04", "2027-11-06",
+                "TEST Card Deposit Guest", 2_000_000.0, "Thẻ tín dụng");
+        cardWithPlan.setPaymentPlan("DEPOSIT_50");
+        assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
+                cardWithPlan, customer, false, null, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("VietQR");
+    }
+
+    @Test
+    void testOnlineVietQrBooking_ZeroDepositTamperingStillEnforcesMinDepositAndHold() {
+        saveTestRoom("TEST-RM-1004", "Test Suite 1004", "Suite", 2_000_000.0);
+
+        Booking tamperedReq = buildBookingRequest(
+                "TEST-BK-TAMPER-QR", "TEST-RM-1004", "2027-11-10", "2027-11-12",
+                "TEST Tampered VietQR Guest", 0.0, "VietQR");
+
+        Booking created = bookingSagaOrchestrator.createBookingWithSaga(
+                tamperedReq,
+                buildTestCustomer("TAMPER-QR"),
+                false,
+                null,
+                false
+        );
+        trackedBookingIds.add(created.getId());
+
+        assertThat(created.getStatus()).isEqualTo("Đang giữ chỗ");
+        assertThat(created.getDepositAmount()).isEqualTo(1_200_000.0);
+        assertThat(created.getGuaranteeType()).isEqualTo("GUARANTEED");
+        assertThat(created.getHoldExpiresAt()).isNotNull();
+        assertThat(roomNightLockRepository.findByBookingId(created.getId()))
+                .hasSize(2)
+                .extracting(RoomNightLock::getLockType)
+                .containsOnly("HOLD");
+    }
+
+    @Test
+    void testPendingPaymentVerification_KeepsRoomReservedTodayAndSkipsTrustPenaltyOnExpiry() {
+        saveTestRoom("TEST-RM-1005", "Test Suite 1005", "Suite", 2_000_000.0);
+        LocalDate today = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE);
+
+        String testUserId = "TEST-USER-PENDING-VERIFY-" + UUID.randomUUID().toString().substring(0, 8);
+        User testUser = User.builder()
+                .id(testUserId)
+                .username(testUserId.toLowerCase())
+                .password("encoded")
+                .fullName("TEST Pending Verify Guest")
+                .email(testUserId.toLowerCase() + "@test.local")
+                .roleId("ROLE_USER")
+                .roles(Set.of("ROLE_USER"))
+                .active(true)
+                .trustScore(40)
+                .holdExpiredCount24h(0)
+                .phoneVerified(false)
+                .createdAt(Instant.now())
+                .build();
+        userRepository.save(testUser);
+
+        try {
+            UserPrincipal principal = UserPrincipal.create(testUser);
+            Booking held = bookingSagaOrchestrator.createBookingWithSaga(
+                    buildBookingRequest("TEST-BK-PV-1", "TEST-RM-1005",
+                            today.toString(), today.plusDays(2).toString(),
+                            "TEST Pending Verify Guest", 0.0, "VietQR"),
+                    principal, false, null, false);
+            trackedBookingIds.add(held.getId());
+            assertThat(held.getStatus()).isEqualTo("Đang giữ chỗ");
+
+            var confirmResult = bookingSagaOrchestrator.confirmCustomerQrPaymentSaga(
+                    held.getId(),
+                    Transaction.builder().amount(held.getDepositAmount()).build(),
+                    principal);
+            Booking pendingVerification = (Booking) confirmResult.get("booking");
+            assertThat(pendingVerification.getStatus()).isEqualTo("Chờ xác nhận thanh toán");
+            assertThat(pendingVerification.getHoldExpiresAt()).isAfter(Instant.now().plus(55, ChronoUnit.MINUTES));
+
+            Room todayRoom = roomAvailabilityService.recomputeTodayRoomStatus("TEST-RM-1005", false);
+            assertThat(todayRoom.getStatus()).isEqualTo("Đã đặt");
+            assertThat(todayRoom.getCurrentGuest()).isEqualTo("TEST Pending Verify Guest");
+
+            Instant expiredAt = Instant.now().minusSeconds(60);
+            pendingVerification.setHoldExpiresAt(expiredAt);
+            bookingRepository.save(pendingVerification);
+
+            List<RoomNightLock> locks = roomNightLockRepository.findByBookingId(held.getId());
+            for (RoomNightLock lock : locks) {
+                lock.setExpiresAt(expiredAt);
+            }
+            roomNightLockRepository.saveAll(locks);
+
+            bookingHoldExpiryScheduler.sweepExpiredBookingHolds();
+
+            Booking expired = bookingRepository.findById(held.getId()).orElseThrow();
+            assertThat(expired.getStatus()).isEqualTo("Hết hạn giữ chỗ");
+            assertThat(roomNightLockRepository.findByBookingId(held.getId())).isEmpty();
+
+            User userAfterExpiry = userRepository.findById(testUserId).orElseThrow();
+            assertThat(userAfterExpiry.getHoldExpiredCount24h()).isZero();
+            assertThat(userAfterExpiry.getHoldBannedUntil()).isNull();
+            assertThat(userAfterExpiry.getTrustScore()).isEqualTo(40);
+        } finally {
+            userRepository.deleteById(testUserId);
+            trustScoreService.invalidateCache(testUserId);
+            mongoTemplate.remove(Query.query(Criteria.where("userId").is(testUserId)), HoldAttempt.class);
         }
     }
 }

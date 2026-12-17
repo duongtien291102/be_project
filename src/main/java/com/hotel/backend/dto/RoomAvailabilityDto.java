@@ -28,7 +28,7 @@ public class RoomAvailabilityDto {
     private boolean availableForRange;
 
     /**
-     * "AVAILABLE" | "HELD" | "BOOKED" | "MAINTENANCE"
+     * "AVAILABLE" | "HELD" | "BOOKED" | "OCCUPIED" | "CLEANING" | "MAINTENANCE"
      */
     private String availabilityState;
 

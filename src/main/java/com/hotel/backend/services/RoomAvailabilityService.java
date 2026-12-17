@@ -41,10 +41,21 @@ public class RoomAvailabilityService {
     private static final int NEXT_AVAILABLE_SEARCH_DAYS = 90;
     private static final int MAX_ALTERNATIVE_ROOMS = 5;
 
+    private static final List<String> ACTIVE_ROOM_BOOKING_STATUSES =
+            List.of("Đã check-in", "Chờ check-in", "Đang giữ chỗ", "Chờ xác nhận thanh toán");
+
     private final RoomRepository roomRepository;
     private final RoomNightLockRepository roomNightLockRepository;
     private final BookingRepository bookingRepository;
     private final RealtimeNotificationService realtimeNotificationService;
+
+    public boolean rangeIncludesToday(LocalDate checkIn, LocalDate checkOut) {
+        if (checkIn == null || checkOut == null) {
+            return false;
+        }
+        LocalDate today = LocalDate.now(HOTEL_ZONE);
+        return !checkIn.isAfter(today) && checkOut.isAfter(today);
+    }
 
     public boolean isLockActive(RoomNightLock lock, Instant now) {
         if (lock == null) {
@@ -95,7 +106,7 @@ public class RoomAvailabilityService {
                 ? roomType.trim()
                 : null;
 
-        List<Room> rooms = roomRepository.findAll().stream()
+        List<Room> rooms = recomputeAllTodayRoomStatuses(false).stream()
                 .filter(room -> normalizedType == null || normalizedType.equalsIgnoreCase(room.getType()))
                 .filter(room -> guests == null || guests <= 0 || room.getMaxGuests() == null || room.getMaxGuests() >= guests)
                 .toList();
@@ -117,8 +128,10 @@ public class RoomAvailabilityService {
     }
 
     public RoomCalendarDto getRoomCalendar(String roomId, LocalDate from, LocalDate to) {
-        Room room = roomRepository.findById(roomId)
-                .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy phòng với mã: " + roomId));
+        Room room = recomputeTodayRoomStatus(roomId, false);
+        if (room == null) {
+            throw new IllegalArgumentException("Không tìm thấy phòng với mã: " + roomId);
+        }
 
         LocalDate effectiveFrom = from != null ? from : LocalDate.now(HOTEL_ZONE).withDayOfMonth(1);
         LocalDate effectiveTo = to != null ? to : effectiveFrom.plusDays(60);
@@ -146,6 +159,16 @@ public class RoomAvailabilityService {
                 bookedDateSet.add(lock.getStayDate());
             }
         }
+
+        List<RoomNightLock> locksForRanges = activeLocks;
+        LocalDate today = LocalDate.now(HOTEL_ZONE);
+        boolean blockTodayPhysically = "Đang thuê".equalsIgnoreCase(room.getStatus())
+                || "Đang dọn".equalsIgnoreCase(room.getStatus());
+        if (blockTodayPhysically && !today.isBefore(effectiveFrom) && today.isBefore(effectiveTo)) {
+            String todayStr = today.toString();
+            bookedDateSet.add(todayStr);
+            locksForRanges = mergeTodayConfirmedLockIfMissing(room.getId(), activeLocks, todayStr);
+        }
         heldDateSet.removeAll(bookedDateSet);
 
         return RoomCalendarDto.builder()
@@ -155,7 +178,7 @@ public class RoomAvailabilityService {
                 .to(effectiveTo.toString())
                 .bookedDates(new ArrayList<>(bookedDateSet))
                 .heldDates(new ArrayList<>(heldDateSet))
-                .ranges(buildDateRanges(activeLocks))
+                .ranges(buildDateRanges(locksForRanges))
                 .build();
     }
 
@@ -166,12 +189,20 @@ public class RoomAvailabilityService {
             List<String> conflictingDates) {
         int nights = (int) Math.max(1L, ChronoUnit.DAYS.between(checkIn, checkOut));
         Instant now = Instant.now();
+        boolean includesToday = rangeIncludesToday(checkIn, checkOut);
 
-        Room targetRoom = roomRepository.findById(roomId).orElse(null);
+        List<Room> allRooms = recomputeAllTodayRoomStatuses(false);
+        Room targetRoom = allRooms.stream()
+                .filter(r -> Objects.equals(r.getId(), roomId))
+                .findFirst()
+                .orElse(null);
         String targetType = targetRoom != null ? targetRoom.getType() : null;
+        boolean targetBlockToday = targetRoom != null
+                && ("Đang thuê".equalsIgnoreCase(targetRoom.getStatus())
+                || "Đang dọn".equalsIgnoreCase(targetRoom.getStatus()));
         String nextAvailableDate = (targetRoom != null && "Bảo trì".equalsIgnoreCase(targetRoom.getStatus()))
                 ? null
-                : findNextAvailableDate(roomId, checkIn, nights, now);
+                : findNextAvailableDate(roomId, checkIn, nights, now, targetBlockToday);
 
         List<RoomNightLock> locksInRange = roomNightLockRepository
                 .findByStayDateGreaterThanEqualAndStayDateLessThan(checkIn.toString(), checkOut.toString());
@@ -186,9 +217,11 @@ public class RoomAvailabilityService {
                 .thenComparing(r -> r.getPrice() != null ? r.getPrice() : Double.MAX_VALUE)
                 .thenComparing(Room::getId, Comparator.nullsLast(Comparator.naturalOrder()));
 
-        List<RoomAvailabilityDto> alternativeRooms = roomRepository.findAll().stream()
+        List<RoomAvailabilityDto> alternativeRooms = allRooms.stream()
                 .filter(room -> !Objects.equals(room.getId(), roomId))
                 .filter(room -> !"Bảo trì".equalsIgnoreCase(room.getStatus()))
+                .filter(room -> !includesToday || (!"Đang thuê".equalsIgnoreCase(room.getStatus())
+                        && !"Đang dọn".equalsIgnoreCase(room.getStatus())))
                 .filter(room -> !occupiedRoomIds.contains(room.getId()))
                 .sorted(altComparator)
                 .limit(MAX_ALTERNATIVE_ROOMS)
@@ -215,6 +248,10 @@ public class RoomAvailabilityService {
     }
 
     public Room recomputeTodayRoomStatus(String roomId) {
+        return recomputeTodayRoomStatus(roomId, true);
+    }
+
+    public Room recomputeTodayRoomStatus(String roomId, boolean broadcast) {
         if (roomId == null || roomId.isBlank()) {
             return null;
         }
@@ -225,26 +262,46 @@ public class RoomAvailabilityService {
 
         LocalDate today = LocalDate.now(HOTEL_ZONE);
         Instant now = Instant.now();
+        List<Booking> activeBookings = bookingRepository.findByRoomIdAndStatusIn(roomId, ACTIVE_ROOM_BOOKING_STATUSES);
+        return reconcileRoom(room, activeBookings, today, now, broadcast);
+    }
 
-        List<Booking> activeBookings = bookingRepository.findByRoomIdAndStatusIn(
-                roomId, List.of("Đã check-in", "Chờ check-in", "Đang giữ chỗ", "Chờ xác nhận thanh toán"));
+    public List<Room> recomputeAllTodayRoomStatuses(boolean broadcast) {
+        LocalDate today = LocalDate.now(HOTEL_ZONE);
+        Instant now = Instant.now();
 
+        List<Room> rooms = roomRepository.findAll();
+        Map<String, List<Booking>> bookingsByRoom = bookingRepository.findByStatusIn(ACTIVE_ROOM_BOOKING_STATUSES)
+                .stream()
+                .filter(b -> b.getRoomId() != null)
+                .collect(Collectors.groupingBy(Booking::getRoomId));
+
+        List<Room> reconciled = new ArrayList<>(rooms.size());
+        for (Room room : rooms) {
+            List<Booking> roomBookings = bookingsByRoom.getOrDefault(room.getId(), Collections.emptyList());
+            reconciled.add(reconcileRoom(room, roomBookings, today, now, broadcast));
+        }
+        return reconciled;
+    }
+
+    private Room reconcileRoom(
+            Room room,
+            List<Booking> roomActiveBookings,
+            LocalDate today,
+            Instant now,
+            boolean broadcast) {
         String newStatus;
         String newGuest;
 
-        Booking checkedIn = activeBookings.stream()
-                .filter(b -> "Đã check-in".equals(b.getStatus()))
-                .findFirst()
-                .orElse(null);
-
+        Booking checkedIn = selectCheckedInBooking(roomActiveBookings, today);
         if (checkedIn != null) {
             newStatus = "Đang thuê";
             newGuest = checkedIn.getCustomerName();
         } else if ("Đang dọn".equals(room.getStatus()) || "Bảo trì".equals(room.getStatus())) {
             newStatus = room.getStatus();
-            newGuest = room.getCurrentGuest();
+            newGuest = null;
         } else {
-            Booking todayBooking = selectTodayReservedBooking(activeBookings, today, now);
+            Booking todayBooking = selectTodayReservedBooking(roomActiveBookings, today, now);
             if (todayBooking != null) {
                 newStatus = "Đã đặt";
                 newGuest = todayBooking.getCustomerName();
@@ -260,15 +317,65 @@ public class RoomAvailabilityService {
             room.setUpdatedAt(Instant.now());
             room = roomRepository.save(room);
 
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("id", room.getId());
-            payload.put("name", room.getName());
-            payload.put("status", room.getStatus());
-            payload.put("currentGuest", room.getCurrentGuest());
-            realtimeNotificationService.broadcast("ROOM_UPDATED", payload);
+            if (broadcast) {
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("id", room.getId());
+                payload.put("name", room.getName());
+                payload.put("status", room.getStatus());
+                payload.put("currentGuest", room.getCurrentGuest());
+                realtimeNotificationService.broadcast("ROOM_UPDATED", payload);
+            }
         }
 
         return room;
+    }
+
+    private Booking selectCheckedInBooking(List<Booking> activeBookings, LocalDate today) {
+        if (activeBookings == null || activeBookings.isEmpty()) {
+            return null;
+        }
+        List<Booking> checkedInList = activeBookings.stream()
+                .filter(b -> "Đã check-in".equals(b.getStatus()))
+                .toList();
+        if (checkedInList.isEmpty()) {
+            return null;
+        }
+        List<Booking> coveringToday = checkedInList.stream()
+                .filter(b -> {
+                    LocalDate checkIn = parseLocalDate(b.getCheckIn());
+                    LocalDate checkOut = parseLocalDate(b.getCheckOut());
+                    if (checkIn == null || checkOut == null || checkOut.isBefore(checkIn)) {
+                        return false;
+                    }
+                    LocalDate effectiveCheckOut = checkOut.isEqual(checkIn) ? checkIn.plusDays(1) : checkOut;
+                    return !today.isBefore(checkIn) && today.isBefore(effectiveCheckOut);
+                })
+                .toList();
+
+        List<Booking> pool = coveringToday.isEmpty() ? checkedInList : coveringToday;
+        Comparator<Booking> latestFirst = Comparator
+                .comparing((Booking b) -> parseLocalDate(b.getCheckIn()), Comparator.nullsLast(Comparator.reverseOrder()))
+                .thenComparing(Booking::getCreatedAtInstant, Comparator.nullsLast(Comparator.reverseOrder()))
+                .thenComparing(Booking::getId, Comparator.nullsLast(Comparator.reverseOrder()));
+        return pool.stream().min(latestFirst).orElse(null);
+    }
+
+    private List<RoomNightLock> mergeTodayConfirmedLockIfMissing(
+            String roomId,
+            List<RoomNightLock> roomLocks,
+            String todayStr) {
+        boolean alreadyConfirmedToday = roomLocks != null && roomLocks.stream()
+                .anyMatch(l -> todayStr.equals(l.getStayDate()) && !"HOLD".equalsIgnoreCase(l.getLockType()));
+        if (alreadyConfirmedToday) {
+            return roomLocks;
+        }
+        List<RoomNightLock> merged = roomLocks != null ? new ArrayList<>(roomLocks) : new ArrayList<>();
+        merged.add(RoomNightLock.builder()
+                .roomId(roomId)
+                .stayDate(todayStr)
+                .lockType("CONFIRMED")
+                .build());
+        return merged;
     }
 
     private Booking selectTodayReservedBooking(List<Booking> activeBookings, LocalDate today, Instant now) {
@@ -276,7 +383,7 @@ public class RoomAvailabilityService {
         for (Booking booking : activeBookings) {
             String status = booking.getStatus();
             boolean isConfirmedPending = "Chờ check-in".equals(status);
-            boolean isActiveHold = "Đang giữ chỗ".equals(status)
+            boolean isActiveHold = ("Đang giữ chỗ".equals(status) || "Chờ xác nhận thanh toán".equals(status))
                     && (booking.getHoldExpiresAt() == null || !booking.getHoldExpiresAt().isBefore(now));
             if (!isConfirmedPending && !isActiveHold) {
                 continue;
@@ -315,13 +422,27 @@ public class RoomAvailabilityService {
         List<DateRangeSummary> conflictRanges = List.of();
         String nextAvailableDate = null;
 
-        if ("Bảo trì".equalsIgnoreCase(room.getStatus())) {
+        LocalDate today = LocalDate.now(HOTEL_ZONE);
+        boolean includesToday = rangeIncludesToday(checkIn, checkIn.plusDays(nights));
+        boolean isMaintenance = "Bảo trì".equalsIgnoreCase(room.getStatus());
+        boolean isOccupiedPhysical = "Đang thuê".equalsIgnoreCase(room.getStatus());
+        boolean isCleaningPhysical = "Đang dọn".equalsIgnoreCase(room.getStatus());
+        boolean isOccupiedToday = includesToday && isOccupiedPhysical;
+        boolean isCleaningToday = includesToday && isCleaningPhysical;
+        boolean blockToday = isOccupiedPhysical || isCleaningPhysical;
+
+        if (isMaintenance) {
             availableForRange = false;
             availabilityState = "MAINTENANCE";
-        } else if (roomLocks == null || roomLocks.isEmpty()) {
-            availableForRange = true;
-            availabilityState = "AVAILABLE";
-        } else {
+        } else if (isOccupiedToday) {
+            availableForRange = false;
+            availabilityState = "OCCUPIED";
+            List<RoomNightLock> mergedLocks = mergeTodayConfirmedLockIfMissing(room.getId(), roomLocks, today.toString());
+            conflictRanges = buildDateRanges(mergedLocks);
+            if (computeNextAvailable) {
+                nextAvailableDate = findNextAvailableDate(room.getId(), checkIn, nights, now, true);
+            }
+        } else if (roomLocks != null && !roomLocks.isEmpty()) {
             availableForRange = false;
             boolean allHold = roomLocks.stream().allMatch(l -> "HOLD".equalsIgnoreCase(l.getLockType()));
             availabilityState = allHold ? "HELD" : "BOOKED";
@@ -334,8 +455,23 @@ public class RoomAvailabilityService {
             }
             conflictRanges = buildDateRanges(roomLocks);
             if (computeNextAvailable) {
-                nextAvailableDate = findNextAvailableDate(room.getId(), checkIn, nights, now);
+                nextAvailableDate = findNextAvailableDate(room.getId(), checkIn, nights, now, blockToday);
             }
+        } else if (isCleaningToday) {
+            availableForRange = false;
+            availabilityState = "CLEANING";
+            conflictRanges = List.of(DateRangeSummary.builder()
+                    .checkIn(today.toString())
+                    .checkOut(today.plusDays(1).toString())
+                    .status("CLEANING")
+                    .bookingId(null)
+                    .build());
+            if (computeNextAvailable) {
+                nextAvailableDate = findNextAvailableDate(room.getId(), checkIn, nights, now, true);
+            }
+        } else {
+            availableForRange = true;
+            availabilityState = "AVAILABLE";
         }
 
         return RoomAvailabilityDto.builder()
@@ -429,7 +565,7 @@ public class RoomAvailabilityService {
         return ranges;
     }
 
-    private String findNextAvailableDate(String roomId, LocalDate checkIn, int nights, Instant now) {
+    private String findNextAvailableDate(String roomId, LocalDate checkIn, int nights, Instant now, boolean blockToday) {
         if (roomId == null || checkIn == null || nights <= 0) {
             return null;
         }
@@ -445,6 +581,9 @@ public class RoomAvailabilityService {
             if (isLockActive(lock, now) && lock.getStayDate() != null) {
                 occupiedDates.add(lock.getStayDate());
             }
+        }
+        if (blockToday) {
+            occupiedDates.add(LocalDate.now(HOTEL_ZONE).toString());
         }
 
         for (int offset = 1; offset <= NEXT_AVAILABLE_SEARCH_DAYS; offset++) {

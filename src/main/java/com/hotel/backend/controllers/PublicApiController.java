@@ -42,6 +42,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
@@ -222,7 +223,7 @@ public class PublicApiController {
 
     @GetMapping("/rooms")
     public ResponseEntity<ApiResponse<List<Room>>> getRooms(@AuthenticationPrincipal UserPrincipal currentUser) {
-        List<Room> rooms = roomRepository.findAll();
+        List<Room> rooms = roomAvailabilityService.recomputeAllTodayRoomStatuses(false);
         if (currentUser == null || !isStaffBookingHandler(currentUser)) {
             rooms = rooms.stream().map(r -> Room.builder()
                     .id(r.getId())
@@ -285,9 +286,17 @@ public class PublicApiController {
             // Staff without catalog permission can only update room occupancy/cleaning status
             Room existing = existingOpt.get();
             existing.setStatus(room.getStatus());
-            existing.setCurrentGuest(room.getCurrentGuest());
+            boolean clearGuest = "Đang dọn".equalsIgnoreCase(room.getStatus())
+                    || "Bảo trì".equalsIgnoreCase(room.getStatus());
+            existing.setCurrentGuest(clearGuest ? null : room.getCurrentGuest());
             existing.setUpdatedAt(Instant.now());
             Room saved = roomRepository.save(existing);
+            if ("Trống".equalsIgnoreCase(saved.getStatus())) {
+                Room reconciled = roomAvailabilityService.recomputeTodayRoomStatus(saved.getId(), false);
+                if (reconciled != null) {
+                    saved = reconciled;
+                }
+            }
             broadcastRoomUpdated(saved);
             auditLogService.log(
                     "UPDATE_ROOM_STATUS",
@@ -301,8 +310,17 @@ public class PublicApiController {
         if (room.getCreatedAt() == null) {
             room.setCreatedAt(existingOpt.map(Room::getCreatedAt).orElseGet(Instant::now));
         }
+        if ("Đang dọn".equalsIgnoreCase(room.getStatus()) || "Bảo trì".equalsIgnoreCase(room.getStatus())) {
+            room.setCurrentGuest(null);
+        }
         room.setUpdatedAt(Instant.now());
         Room saved = roomRepository.save(room);
+        if ("Trống".equalsIgnoreCase(saved.getStatus())) {
+            Room reconciled = roomAvailabilityService.recomputeTodayRoomStatus(saved.getId(), false);
+            if (reconciled != null) {
+                saved = reconciled;
+            }
+        }
         broadcastRoomUpdated(saved);
         boolean isNewRoom = existingOpt.isEmpty();
         auditLogService.log(
@@ -359,9 +377,14 @@ public class PublicApiController {
         String clientIp = httpRequest != null ? httpRequest.getRemoteAddr() : null;
         Booking saved = bookingSagaOrchestrator.createBookingWithSaga(
                 booking, currentUser, isStaff, idempotencyKey, effectiveSimulateFailure, clientIp, captchaToken);
-        String message = "Đang giữ chỗ".equals(saved.getStatus())
-                ? "Đã giữ chỗ phòng tạm thời trong 2 phút, vui lòng hoàn tất thanh toán VietQR"
-                : "Đặt phòng thành công";
+        String message = "Đặt phòng thành công";
+        if ("Đang giữ chỗ".equals(saved.getStatus())) {
+            long remainingSeconds = saved.getHoldExpiresAt() != null
+                    ? Math.max(0L, Duration.between(Instant.now(), saved.getHoldExpiresAt()).getSeconds())
+                    : 0L;
+            long holdMinutes = Math.max(1L, Math.round(remainingSeconds / 60.0));
+            message = "Đã giữ chỗ phòng tạm thời trong " + holdMinutes + " phút, vui lòng hoàn tất thanh toán VietQR";
+        }
         return ResponseEntity.ok(ApiResponse.ok(message, saved));
     }
 

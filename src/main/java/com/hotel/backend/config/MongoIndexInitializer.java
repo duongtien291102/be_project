@@ -5,6 +5,7 @@ import com.hotel.backend.models.HoldAttempt;
 import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.RoomNightLockRepository;
+import com.hotel.backend.services.RoomAvailabilityService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.CommandLineRunner;
@@ -34,11 +35,13 @@ public class MongoIndexInitializer implements CommandLineRunner {
 
     private final MongoTemplate mongoTemplate;
     private final RoomNightLockRepository roomNightLockRepository;
+    private final RoomAvailabilityService roomAvailabilityService;
 
     @Override
     public void run(String... args) {
         ensureIndexes();
         backfillActiveBookingLocks();
+        roomAvailabilityService.recomputeAllTodayRoomStatuses(false);
     }
 
     private void ensureIndexes() {
