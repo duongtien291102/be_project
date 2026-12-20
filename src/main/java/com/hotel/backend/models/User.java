@@ -91,6 +91,9 @@ public class User {
     private long tokenVersion = 0L;
 
     @Builder.Default
+    private Long profileVersion = 0L;
+
+    @Builder.Default
     private Integer trustScore = 30;
 
     @Builder.Default

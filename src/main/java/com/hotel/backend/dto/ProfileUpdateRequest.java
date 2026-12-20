@@ -53,4 +53,6 @@ public class ProfileUpdateRequest {
 
     @Size(max = 500000, message = "Ảnh đại diện vượt quá dung lượng cho phép")
     private String avatar;
+
+    private Long profileVersion;
 }

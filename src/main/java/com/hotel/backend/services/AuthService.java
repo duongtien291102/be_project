@@ -9,6 +9,11 @@ import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.mongodb.core.FindAndModifyOptions;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.DisabledException;
@@ -37,10 +42,13 @@ public class AuthService {
 
     private static final String INVALID_CREDENTIALS_MSG = "Tài khoản hoặc mật khẩu không chính xác";
     private static final String ACCOUNT_LOCKED_MSG = "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa.";
+    private static final String PROFILE_CONFLICT_MSG =
+            "Hồ sơ đã được cập nhật ở tab/thiết bị khác. Vui lòng tải lại trước khi lưu.";
 
     private final AuthenticationManager authenticationManager;
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
+    private final MongoTemplate mongoTemplate;
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenProvider tokenProvider;
 
@@ -127,6 +135,7 @@ public class AuthService {
                 .lastLogin(nowStr)
                 .roles(Set.of("ROLE_USER"))
                 .active(true)
+                .profileVersion(0L)
                 .createdAt(Instant.now())
                 .updatedAt(Instant.now())
                 .build();
@@ -152,12 +161,22 @@ public class AuthService {
         User user = userRepository.findByUsername(username)
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy thông tin người dùng."));
 
+        long currentVersion = user.getProfileVersion() != null ? user.getProfileVersion() : 0L;
+        Long clientVersion = profileUpdate.getProfileVersion();
+        if (clientVersion != null && !clientVersion.equals(currentVersion)) {
+            throw new IllegalStateException(PROFILE_CONFLICT_MSG);
+        }
+
+        Update update = new Update();
+
         if (profileUpdate.getFullName() != null && !profileUpdate.getFullName().isBlank()) {
-            user.setFullName(profileUpdate.getFullName().trim());
-            user.setName(profileUpdate.getFullName().trim());
+            String fullName = profileUpdate.getFullName().trim();
+            update.set("fullName", fullName);
+            update.set("name", fullName);
         } else if (profileUpdate.getName() != null && !profileUpdate.getName().isBlank()) {
-            user.setName(profileUpdate.getName().trim());
-            user.setFullName(profileUpdate.getName().trim());
+            String name = profileUpdate.getName().trim();
+            update.set("name", name);
+            update.set("fullName", name);
         }
         if (profileUpdate.getPhone() != null) {
             String nextPhone = profileUpdate.getPhone().trim();
@@ -165,28 +184,57 @@ public class AuthService {
                     .anyMatch(other -> !other.getId().equals(user.getId()))) {
                 throw new IllegalArgumentException("Số điện thoại đã được sử dụng bởi tài khoản khác.");
             }
-            user.setPhone(nextPhone);
+            update.set("phone", nextPhone);
         }
-        if (profileUpdate.getDob() != null) user.setDob(profileUpdate.getDob());
-        if (profileUpdate.getGender() != null) user.setGender(profileUpdate.getGender());
-        if (profileUpdate.getNationality() != null) user.setNationality(profileUpdate.getNationality());
-        if (profileUpdate.getAddress() != null) user.setAddress(profileUpdate.getAddress());
+        if (profileUpdate.getDob() != null) update.set("dob", profileUpdate.getDob());
+        if (profileUpdate.getGender() != null) update.set("gender", profileUpdate.getGender());
+        if (profileUpdate.getNationality() != null) update.set("nationality", profileUpdate.getNationality());
+        if (profileUpdate.getAddress() != null) update.set("address", profileUpdate.getAddress());
         if (profileUpdate.getCccd() != null) {
             String nextCccd = profileUpdate.getCccd().trim();
             if (!nextCccd.isBlank() && userRepository.findAllByCccd(nextCccd).stream()
                     .anyMatch(other -> !other.getId().equals(user.getId()))) {
                 throw new IllegalArgumentException("Số CCCD đã được sử dụng bởi tài khoản khác.");
             }
-            user.setCccd(nextCccd);
+            update.set("cccd", nextCccd);
         }
-        if (profileUpdate.getCccdDate() != null) user.setCccdDate(profileUpdate.getCccdDate());
-        if (profileUpdate.getCccdPlace() != null) user.setCccdPlace(profileUpdate.getCccdPlace());
-        if (profileUpdate.getCccdFront() != null) user.setCccdFront(profileUpdate.getCccdFront());
-        if (profileUpdate.getCccdBack() != null) user.setCccdBack(profileUpdate.getCccdBack());
-        if (profileUpdate.getAvatar() != null) user.setAvatar(profileUpdate.getAvatar());
+        if (profileUpdate.getCccdDate() != null) update.set("cccdDate", profileUpdate.getCccdDate());
+        if (profileUpdate.getCccdPlace() != null) update.set("cccdPlace", profileUpdate.getCccdPlace());
+        if (profileUpdate.getCccdFront() != null) update.set("cccdFront", profileUpdate.getCccdFront());
+        if (profileUpdate.getCccdBack() != null) update.set("cccdBack", profileUpdate.getCccdBack());
+        if (profileUpdate.getAvatar() != null) update.set("avatar", profileUpdate.getAvatar());
 
-        user.setUpdatedAt(Instant.now());
-        User saved = userRepository.save(user);
+        update.set("profileVersion", currentVersion + 1L);
+        update.set("updatedAt", Instant.now());
+
+        Query query;
+        if (clientVersion != null) {
+            if (clientVersion == 0L) {
+                query = Query.query(new Criteria().andOperator(
+                        Criteria.where("_id").is(user.getId()),
+                        new Criteria().orOperator(
+                                Criteria.where("profileVersion").is(0L),
+                                Criteria.where("profileVersion").exists(false),
+                                Criteria.where("profileVersion").is(null)
+                        )
+                ));
+            } else {
+                query = Query.query(Criteria.where("_id").is(user.getId())
+                        .and("profileVersion").is(clientVersion));
+            }
+        } else {
+            query = Query.query(Criteria.where("_id").is(user.getId()));
+        }
+
+        User saved = mongoTemplate.findAndModify(
+                query,
+                update,
+                FindAndModifyOptions.options().returnNew(true),
+                User.class
+        );
+        if (saved == null) {
+            throw new IllegalStateException(PROFILE_CONFLICT_MSG);
+        }
         return buildAuthResponse(saved, null);
     }
 
@@ -216,6 +264,7 @@ public class AuthService {
                 .cccdPlace(user.getCccdPlace())
                 .cccdFront(user.getCccdFront())
                 .cccdBack(user.getCccdBack())
+                .profileVersion(user.getProfileVersion() != null ? user.getProfileVersion() : 0L)
                 .roles(user.getRoles())
                 .effectivePermissions(effectivePermissions)
                 .build();

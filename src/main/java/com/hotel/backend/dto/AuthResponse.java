@@ -35,6 +35,7 @@ public class AuthResponse {
     private String cccdPlace;
     private String cccdFront;
     private String cccdBack;
+    private Long profileVersion;
     private Set<String> roles;
     private Map<String, Boolean> effectivePermissions;
 }
