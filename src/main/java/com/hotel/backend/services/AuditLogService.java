@@ -14,6 +14,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
+import java.text.NumberFormat;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
@@ -26,6 +27,13 @@ import java.util.UUID;
 public class AuditLogService {
 
     private final AuditLogRepository auditLogRepository;
+
+    public static String formatVnd(Double amount) {
+        long rounded = (amount != null && Double.isFinite(amount)) ? Math.round(amount) : 0L;
+        NumberFormat nf = NumberFormat.getIntegerInstance(Locale.forLanguageTag("vi-VN"));
+        nf.setGroupingUsed(true);
+        return nf.format(rounded) + " ₫";
+    }
 
     public void log(String action, String entityType, String entityId, String summary) {
         log(action, entityType, entityId, summary, null);

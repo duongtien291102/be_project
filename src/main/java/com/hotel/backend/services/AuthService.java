@@ -11,8 +11,11 @@ import com.hotel.backend.repositories.UserRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.authentication.DisabledException;
+import org.springframework.security.authentication.LockedException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
@@ -32,6 +35,9 @@ public class AuthService {
     private static final DateTimeFormatter LOGIN_TIME_FMT =
             DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").withZone(ZoneId.of("Asia/Ho_Chi_Minh"));
 
+    private static final String INVALID_CREDENTIALS_MSG = "Tài khoản hoặc mật khẩu không chính xác";
+    private static final String ACCOUNT_LOCKED_MSG = "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa.";
+
     private final AuthenticationManager authenticationManager;
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
@@ -45,15 +51,29 @@ public class AuthService {
         User user = userRepository.findByUsernameOrEmail(input, input)
                 .or(() -> findUniqueMatch(userRepository.findAllByPhone(input)))
                 .or(() -> findUniqueMatch(userRepository.findAllByCccd(input)))
-                .orElseThrow(() -> new BadCredentialsException("Tài khoản hoặc mật khẩu không chính xác"));
+                .orElseThrow(() -> new BadCredentialsException(INVALID_CREDENTIALS_MSG));
 
-        if (!user.isActive() || "locked".equalsIgnoreCase(user.getStatus())) {
-            throw new BadCredentialsException("Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa.");
+        if (request.getPassword() == null || user.getPassword() == null
+                || !passwordEncoder.matches(request.getPassword(), user.getPassword())) {
+            throw new BadCredentialsException(INVALID_CREDENTIALS_MSG);
         }
 
-        Authentication authentication = authenticationManager.authenticate(
-                new UsernamePasswordAuthenticationToken(user.getUsername(), request.getPassword())
-        );
+        if (!user.isActive() || "locked".equalsIgnoreCase(user.getStatus())) {
+            throw new BadCredentialsException(ACCOUNT_LOCKED_MSG);
+        }
+
+        Authentication authentication;
+        try {
+            authentication = authenticationManager.authenticate(
+                    new UsernamePasswordAuthenticationToken(user.getUsername(), request.getPassword())
+            );
+        } catch (DisabledException | LockedException ex) {
+            throw new BadCredentialsException(ACCOUNT_LOCKED_MSG);
+        } catch (BadCredentialsException ex) {
+            throw new BadCredentialsException(INVALID_CREDENTIALS_MSG);
+        } catch (AuthenticationException ex) {
+            throw new BadCredentialsException(INVALID_CREDENTIALS_MSG);
+        }
 
         user.setLastLogin(LOGIN_TIME_FMT.format(Instant.now()));
         userRepository.save(user);

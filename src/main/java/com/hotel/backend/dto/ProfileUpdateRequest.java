@@ -1,5 +1,6 @@
 package com.hotel.backend.dto;
 
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 
@@ -13,6 +14,10 @@ public class ProfileUpdateRequest {
     private String name;
 
     @Size(max = 25, message = "Số điện thoại không được vượt quá 25 ký tự")
+    @Pattern(
+            regexp = "^\\s*(?:(0|\\+84)[0-9]{9})?\\s*$",
+            message = "Số điện thoại không hợp lệ (phải gồm 10 chữ số bắt đầu bằng 0 hoặc +84 theo sau 9 chữ số)"
+    )
     private String phone;
 
     @Size(max = 20, message = "Ngày sinh không hợp lệ")
@@ -28,6 +33,10 @@ public class ProfileUpdateRequest {
     private String address;
 
     @Size(max = 30, message = "Số CCCD/Hộ chiếu không hợp lệ")
+    @Pattern(
+            regexp = "^\\s*(?:[0-9]{9}|[0-9]{12})?\\s*$",
+            message = "Số CCCD không hợp lệ (chỉ gồm 9 hoặc 12 chữ số)"
+    )
     private String cccd;
 
     @Size(max = 20, message = "Ngày cấp CCCD không hợp lệ")
