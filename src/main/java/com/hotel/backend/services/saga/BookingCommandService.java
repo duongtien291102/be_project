@@ -279,17 +279,31 @@ public class BookingCommandService {
             double clampedPaid = Math.min(Math.max(0.0, requestedPaid), serverTotalAmount);
             request.setPaidAmount(clampedPaid);
             request.setRemainingAmount(Math.max(0.0, serverTotalAmount - clampedPaid));
-            if (request.getStatus() == null || request.getStatus().isBlank()) {
-                request.setStatus("Chờ check-in");
-            }
+            String effectiveStatus = (request.getStatus() == null || request.getStatus().isBlank())
+                    ? "Chờ check-in"
+                    : request.getStatus().trim();
+            request.setStatus(effectiveStatus);
             request.setHoldExpiresAt(null);
-            request.setPaymentPlan(resolvePaymentPlan(request, true));
-            if (request.getGuaranteeType() == null || request.getGuaranteeType().isBlank()) {
-                request.setGuaranteeType(
-                        Math.max(clampedDeposit, clampedPaid) > 0.0
-                                ? GUARANTEE_GUARANTEED
-                                : GUARANTEE_NON_GUARANTEED
-                );
+            if (clampedPaid <= 0.0
+                    && !"Đang giữ chỗ".equals(effectiveStatus)
+                    && !"Chờ xác nhận thanh toán".equals(effectiveStatus)) {
+                request.setDepositAmount(0.0);
+                request.setDepositMethod(METHOD_PAY_AT_HOTEL);
+                request.setPaymentPlan(PLAN_PAY_AT_HOTEL);
+                request.setGuaranteeType(GUARANTEE_NON_GUARANTEED);
+            } else {
+                if (clampedPaid > 0.0) {
+                    request.setDepositAmount(clampedPaid);
+                }
+                request.setPaymentPlan(resolvePaymentPlan(request, true));
+                if (request.getGuaranteeType() == null || request.getGuaranteeType().isBlank()) {
+                    double effectiveDeposit = request.getDepositAmount() != null ? request.getDepositAmount() : 0.0;
+                    request.setGuaranteeType(
+                            Math.max(effectiveDeposit, clampedPaid) > 0.0
+                                    ? GUARANTEE_GUARANTEED
+                                    : GUARANTEE_NON_GUARANTEED
+                    );
+                }
             }
         }
 

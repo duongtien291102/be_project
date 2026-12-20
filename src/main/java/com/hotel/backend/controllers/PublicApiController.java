@@ -57,6 +57,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -246,6 +247,7 @@ public class PublicApiController {
         }
         return transactionRepository.findByBookingId(bookingId).stream()
                 .filter(this::isConfirmedTransaction)
+                .filter(tx -> !FinancialSummaryService.isServiceTransaction(tx))
                 .mapToDouble(tx -> tx.getAmount() != null ? Math.max(0.0, tx.getAmount()) : 0.0)
                 .sum();
     }
@@ -307,6 +309,42 @@ public class PublicApiController {
                 roomAvailabilityService.getRoomCalendar(id, fromDate, toDate)));
     }
 
+    private boolean isCatalogFieldModified(Room existing, Room incoming) {
+        if (!Objects.equals(existing.getName(), incoming.getName())
+                || !Objects.equals(existing.getType(), incoming.getType())) {
+            return true;
+        }
+        boolean priceChanged = existing.getPrice() == null
+                ? incoming.getPrice() != null
+                : (incoming.getPrice() == null || Double.compare(existing.getPrice(), incoming.getPrice()) != 0);
+        if (priceChanged) {
+            return true;
+        }
+        if (incoming.getImage() != null && !Objects.equals(existing.getImage(), incoming.getImage())) {
+            return true;
+        }
+        if (incoming.getBeds() != null && !Objects.equals(existing.getBeds(), incoming.getBeds())) {
+            return true;
+        }
+        if (incoming.getView() != null && !Objects.equals(existing.getView(), incoming.getView())) {
+            return true;
+        }
+        if (incoming.getSize() != null && !Objects.equals(existing.getSize(), incoming.getSize())) {
+            return true;
+        }
+        return incoming.getMaxGuests() != null && !Objects.equals(existing.getMaxGuests(), incoming.getMaxGuests());
+    }
+
+    private boolean isAllowedCleaningStatus(String status) {
+        if (status == null || status.isBlank()) {
+            return false;
+        }
+        String trimmed = status.trim();
+        return "Trống".equalsIgnoreCase(trimmed)
+                || "Đang dọn".equalsIgnoreCase(trimmed)
+                || "Bảo trì".equalsIgnoreCase(trimmed);
+    }
+
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'manage_rooms', 'room_cleaning', 'room_checkin_checkout')")
     @PostMapping("/rooms")
     public ResponseEntity<ApiResponse<Room>> createOrUpdateRoom(
@@ -320,12 +358,27 @@ public class PublicApiController {
         }
 
         if (existingOpt.isPresent() && !canManageCatalog) {
-            // Staff without catalog permission can only update room occupancy/cleaning status
             Room existing = existingOpt.get();
-            existing.setStatus(room.getStatus());
-            boolean clearGuest = "Đang dọn".equalsIgnoreCase(room.getStatus())
-                    || "Bảo trì".equalsIgnoreCase(room.getStatus());
-            existing.setCurrentGuest(clearGuest ? null : room.getCurrentGuest());
+            if (isCatalogFieldModified(existing, room)) {
+                throw new AccessDeniedException("Bạn không có quyền chỉnh sửa thông tin danh mục phòng (tên, hạng phòng, giá phòng).");
+            }
+            boolean canCheckInOut = hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "room_checkin_checkout");
+            if (!canCheckInOut) {
+                if (!isAllowedCleaningStatus(room.getStatus())) {
+                    throw new AccessDeniedException("Quyền dọn phòng chỉ cho phép cập nhật trạng thái dọn phòng (Trống / Đang dọn / Bảo trì).");
+                }
+                if ("Đang thuê".equalsIgnoreCase(existing.getStatus()) || "Đã đặt".equalsIgnoreCase(existing.getStatus())) {
+                    throw new AccessDeniedException("Không thể đổi trạng thái dọn phòng khi phòng đang có khách thuê hoặc đã được đặt.");
+                }
+                existing.setStatus(room.getStatus().trim());
+                existing.setCurrentGuest(null);
+            } else {
+                existing.setStatus(room.getStatus());
+                boolean clearGuest = "Đang dọn".equalsIgnoreCase(room.getStatus())
+                        || "Bảo trì".equalsIgnoreCase(room.getStatus())
+                        || "Trống".equalsIgnoreCase(room.getStatus());
+                existing.setCurrentGuest(clearGuest ? null : room.getCurrentGuest());
+            }
             existing.setUpdatedAt(Instant.now());
             Room saved = roomRepository.save(existing);
             if ("Trống".equalsIgnoreCase(saved.getStatus())) {
@@ -368,6 +421,46 @@ public class PublicApiController {
                         + saved.getId() + " (" + saved.getName() + ")"
         );
         return ResponseEntity.ok(ApiResponse.ok("Lưu thông tin phòng thành công", saved));
+    }
+
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'manage_rooms', 'room_cleaning')")
+    @PatchMapping("/rooms/{id}/cleaning-status")
+    public ResponseEntity<ApiResponse<Room>> updateRoomCleaningStatus(
+            @PathVariable String id,
+            @RequestParam(required = false) String status,
+            @RequestBody(required = false) Map<String, String> body,
+            @AuthenticationPrincipal UserPrincipal currentUser) {
+        String targetStatus = (status != null && !status.isBlank())
+                ? status.trim()
+                : (body != null && body.get("status") != null ? body.get("status").trim() : null);
+        if (!isAllowedCleaningStatus(targetStatus)) {
+            throw new IllegalArgumentException("Trạng thái dọn phòng không hợp lệ (chỉ chấp nhận: Trống, Đang dọn, Bảo trì).");
+        }
+        return roomRepository.findById(id).map(existing -> {
+            boolean canManageCatalog = hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "manage_rooms");
+            if (!canManageCatalog
+                    && ("Đang thuê".equalsIgnoreCase(existing.getStatus()) || "Đã đặt".equalsIgnoreCase(existing.getStatus()))) {
+                throw new AccessDeniedException("Không thể đổi trạng thái dọn phòng khi phòng đang có khách thuê hoặc đã được đặt.");
+            }
+            existing.setStatus(targetStatus);
+            existing.setCurrentGuest(null);
+            existing.setUpdatedAt(Instant.now());
+            Room saved = roomRepository.save(existing);
+            if ("Trống".equalsIgnoreCase(saved.getStatus())) {
+                Room reconciled = roomAvailabilityService.recomputeTodayRoomStatus(saved.getId(), false);
+                if (reconciled != null) {
+                    saved = reconciled;
+                }
+            }
+            broadcastRoomUpdated(saved);
+            auditLogService.log(
+                    "UPDATE_ROOM_STATUS",
+                    "ROOM",
+                    saved.getId(),
+                    "Cập nhật trạng thái dọn phòng " + saved.getId() + " → " + saved.getStatus()
+            );
+            return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái dọn phòng thành công", saved));
+        }).orElse(ResponseEntity.notFound().build());
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'manage_rooms')")
@@ -475,7 +568,7 @@ public class PublicApiController {
         return ResponseEntity.ok(ApiResponse.ok(sortBookingsNewestFirst(ownBookings)));
     }
 
-    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_RECEPTIONIST', 'ROLE_CASHIER', 'ROLE_USER', 'manage_bookings', 'create_booking', 'room_checkin_checkout')")
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_USER', 'create_booking')")
     @PostMapping("/bookings")
     public ResponseEntity<ApiResponse<Booking>> createBooking(
             @Valid @RequestBody Booking booking,
@@ -485,6 +578,9 @@ public class PublicApiController {
             @AuthenticationPrincipal UserPrincipal currentUser,
             HttpServletRequest httpRequest) {
         boolean isStaff = isStaffBookingHandler(currentUser);
+        if (isStaff && !hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "create_booking")) {
+            throw new AccessDeniedException("Bạn không có quyền tạo đơn đặt phòng trực tiếp (yêu cầu quyền create_booking).");
+        }
         boolean effectiveSimulateFailure = simulatePaymentFailure
                 && hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN");
         String clientIp = httpRequest != null ? httpRequest.getRemoteAddr() : null;
@@ -507,11 +603,16 @@ public class PublicApiController {
         }
         String message = "Đặt phòng thành công";
         if ("Đang giữ chỗ".equals(saved.getStatus())) {
-            long remainingSeconds = saved.getHoldExpiresAt() != null
-                    ? Math.max(0L, Duration.between(Instant.now(), saved.getHoldExpiresAt()).getSeconds())
+            long remainingMillis = saved.getHoldExpiresAt() != null
+                    ? Math.max(0L, Duration.between(Instant.now(), saved.getHoldExpiresAt()).toMillis())
                     : 0L;
-            long holdMinutes = Math.max(1L, Math.round(remainingSeconds / 60.0));
-            message = "Đã giữ chỗ phòng tạm thời trong " + holdMinutes + " phút, vui lòng hoàn tất thanh toán VietQR";
+            if (remainingMillis > 0L && remainingMillis < 50_000L) {
+                long holdSeconds = Math.max(1L, Math.round(remainingMillis / 1000.0));
+                message = "Đã giữ chỗ phòng tạm thời trong " + holdSeconds + " giây, vui lòng hoàn tất thanh toán VietQR";
+            } else {
+                long holdMinutes = Math.max(1L, Math.round(remainingMillis / 60_000.0));
+                message = "Đã giữ chỗ phòng tạm thời trong " + holdMinutes + " phút, vui lòng hoàn tất thanh toán VietQR";
+            }
         }
         return ResponseEntity.ok(ApiResponse.ok(message, saved));
     }
@@ -537,6 +638,10 @@ public class PublicApiController {
             @RequestBody(required = false) BookingStatusUpdateRequest body,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         return bookingRepository.findById(id).map(booking -> {
+            if (status == null || status.isBlank()) {
+                throw new IllegalArgumentException("Trạng thái đích không được để trống.");
+            }
+
             boolean isStaff = isStaffBookingHandler(currentUser);
 
             if (!isStaff) {
@@ -546,30 +651,35 @@ public class PublicApiController {
                 if (!"Đã hủy".equals(status)) {
                     throw new AccessDeniedException("Khách hàng chỉ có thể tự hủy đơn đặt phòng của mình.");
                 }
-                if (!"Đang giữ chỗ".equals(booking.getStatus())
-                        && !"Chờ xác nhận thanh toán".equals(booking.getStatus())
-                        && !"Chờ check-in".equals(booking.getStatus())) {
-                    throw new AccessDeniedException("Chỉ có thể hủy đơn khi đang giữ chỗ hoặc chờ check-in.");
-                }
             } else {
-                if ("Đã hủy".equals(status) && !hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "cancel_booking", "manage_bookings")) {
-                    throw new AccessDeniedException("Bạn không có quyền hủy đơn đặt phòng.");
-                }
-                if (("Đã check-in".equals(status) || "Đã hoàn thành".equals(status))
-                        && !hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "room_checkin_checkout", "manage_bookings", "manage_finances")) {
-                    throw new AccessDeniedException("Bạn không có quyền check-in / trả phòng.");
+                if ("Đã hủy".equals(status)) {
+                    if (!hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "cancel_booking")) {
+                        throw new AccessDeniedException("Bạn không có quyền hủy đơn đặt phòng.");
+                    }
+                } else if ("Đã check-in".equals(status) || "Đã hoàn thành".equals(status)) {
+                    if (!hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "room_checkin_checkout")) {
+                        throw new AccessDeniedException("Bạn không có quyền check-in / trả phòng.");
+                    }
+                } else {
+                    if (!hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "room_checkin_checkout")) {
+                        throw new AccessDeniedException("Bạn không có quyền cập nhật trạng thái đơn đặt phòng.");
+                    }
                 }
             }
 
             String currentStatus = booking.getStatus();
-            if (status == null || status.isBlank()) {
-                throw new IllegalArgumentException("Trạng thái đích không được để trống.");
-            }
             if ("Đã hủy".equals(currentStatus)
                     || "Hết hạn giữ chỗ".equals(currentStatus)
                     || "Đã hoàn thành".equals(currentStatus)) {
                 throw new IllegalStateException(
                         "Đơn đặt phòng đang ở trạng thái kết thúc '" + currentStatus + "', không thể chuyển sang '" + status + "'.");
+            }
+            if (!isStaff
+                    && !"Đang giữ chỗ".equals(currentStatus)
+                    && !"Chờ xác nhận thanh toán".equals(currentStatus)
+                    && !"Chờ check-in".equals(currentStatus)) {
+                throw new IllegalStateException(
+                        "Chỉ có thể hủy đơn khi đang giữ chỗ, chờ xác nhận thanh toán hoặc chờ check-in (hiện tại: '" + currentStatus + "').");
             }
             if ("Đã hoàn thành".equals(status) && !"Đã check-in".equals(currentStatus)) {
                 throw new IllegalStateException(
@@ -631,7 +741,7 @@ public class PublicApiController {
         }).orElse(ResponseEntity.notFound().build());
     }
 
-    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'manage_bookings', 'room_checkin_checkout')")
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'room_checkin_checkout')")
     @PutMapping("/bookings/{id}/change-room")
     public ResponseEntity<ApiResponse<Booking>> changeBookingRoom(
             @PathVariable String id,
@@ -649,7 +759,7 @@ public class PublicApiController {
         return ResponseEntity.ok(ApiResponse.ok("Đổi phòng cho khách thành công", updated));
     }
 
-    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'cancel_booking', 'manage_bookings')")
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'cancel_booking')")
     @DeleteMapping("/bookings/{id}")
     public ResponseEntity<ApiResponse<Void>> deleteBooking(@PathVariable String id) {
         String roomId = bookingRepository.findById(id)
@@ -670,7 +780,7 @@ public class PublicApiController {
         return ResponseEntity.ok(ApiResponse.ok("Đã xóa đơn đặt phòng", null));
     }
 
-    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'manage_bookings', 'config_permissions')")
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'config_permissions')")
     @GetMapping("/sagas")
     public ResponseEntity<ApiResponse<List<BookingSaga>>> getBookingSagas() {
         return ResponseEntity.ok(ApiResponse.ok(bookingSagaRepository.findTop100ByOrderByCreatedAtDesc()));
@@ -823,15 +933,37 @@ public class PublicApiController {
             tx.setStatus("Đã hoàn tất");
         }
 
+        if (tx.getCategory() != null && !tx.getCategory().isBlank()) {
+            String normalizedCat = tx.getCategory().trim().toUpperCase();
+            if ("SERVICE".equals(normalizedCat) || "ROOM".equals(normalizedCat)) {
+                tx.setCategory(normalizedCat);
+            } else {
+                tx.setCategory(null);
+            }
+        } else {
+            tx.setCategory(null);
+        }
         if (tx.getId() == null || tx.getId().isBlank() || transactionRepository.existsById(tx.getId())) {
             tx.setId(generateUniqueId("TX-", transactionRepository::existsById));
         }
         if (tx.getCreatedAtInstant() == null) {
             tx.setCreatedAtInstant(Instant.now());
         }
+        var txZoned = tx.getCreatedAtInstant().atZone(RoomAvailabilityService.HOTEL_ZONE);
+        if (tx.getYear() == null) {
+            tx.setYear(txZoned.getYear());
+        }
+        if (tx.getMonth() == null) {
+            tx.setMonth(txZoned.getMonthValue());
+        }
         Transaction saved = transactionRepository.save(tx);
-        if (isConfirmedTransaction(saved) && !isBlank(saved.getBookingId())) {
+        if (isConfirmedTransaction(saved)
+                && !FinancialSummaryService.isServiceTransaction(saved)
+                && !isBlank(saved.getBookingId())) {
             bookingRepository.findById(saved.getBookingId().trim()).ifPresent(linkedBooking -> {
+                if ("Đã hủy".equals(linkedBooking.getStatus()) || "Hết hạn giữ chỗ".equals(linkedBooking.getStatus())) {
+                    return;
+                }
                 double total = linkedBooking.getTotalAmount() != null ? Math.max(0.0, linkedBooking.getTotalAmount()) : 0.0;
                 double existingPaid = linkedBooking.getPaidAmount() != null ? Math.max(0.0, linkedBooking.getPaidAmount()) : 0.0;
                 double confirmedTxPaid = calculateConfirmedTransactionsPaid(linkedBooking.getId());

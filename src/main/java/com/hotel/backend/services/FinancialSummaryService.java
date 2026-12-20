@@ -16,6 +16,7 @@ import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -23,7 +24,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
 
@@ -40,6 +40,8 @@ public class FinancialSummaryService {
             List.of("Chờ xác nhận", "Chờ thanh toán", "Đã hủy");
     private static final List<String> INACTIVE_BOOKING_STATUSES =
             List.of("Đã hủy", "Hết hạn giữ chỗ");
+    private static final List<String> NON_STAY_BOOKING_STATUSES =
+            List.of("Đã hủy", "Hết hạn giữ chỗ", "Đang giữ chỗ");
     private static final List<String> DEPOSIT_HOLDING_STATUSES =
             List.of("Chờ check-in", "Chờ xác nhận thanh toán", "Đã check-in");
     private static final List<String> TERMINAL_OR_INACTIVE_BOOKING_STATUSES =
@@ -47,9 +49,28 @@ public class FinancialSummaryService {
     private static final List<String> CARD_METHOD_ALIASES =
             List.of("Thẻ tín dụng", "Thẻ POS", "POS");
 
-    private static final String SERVICE_REGEX = "dịch vụ|minibar|ẩm thực|spa";
+    private static final String SERVICE_REGEX = "dịch vụ|minibar|mini-bar|ẩm thực|spa|buffet|giặt ủi|đưa đón";
+    private static final Pattern SERVICE_PATTERN =
+            Pattern.compile(SERVICE_REGEX, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final String DEPOSIT_REGEX = "cọc|50%";
     private static final String HOTEL_TIMEZONE = "Asia/Ho_Chi_Minh";
+
+    public static boolean isServiceTransaction(Transaction tx) {
+        if (tx == null) {
+            return false;
+        }
+        if (tx.getCategory() != null && !tx.getCategory().isBlank()) {
+            String normalized = tx.getCategory().trim().toUpperCase();
+            if ("SERVICE".equals(normalized)) {
+                return true;
+            }
+            if ("ROOM".equals(normalized)) {
+                return false;
+            }
+        }
+        String type = tx.getType();
+        return type != null && SERVICE_PATTERN.matcher(type).find();
+    }
 
     private final MongoTemplate mongoTemplate;
 
@@ -95,7 +116,7 @@ public class FinancialSummaryService {
                                                 .append("then", CHANNEL_CARD)
                                 ))
                                 .append("default", CHANNEL_OTHER)))
-                        .append("isService", buildRegexMatch("$type", SERVICE_REGEX))
+                        .append("isService", buildIsServiceExpression())
                         .append("isDeposit", buildRegexMatch("$type", DEPOSIT_REGEX))
                 ),
                 new Document("$group", new Document()
@@ -211,7 +232,7 @@ public class FinancialSummaryService {
                                         new Document("$month", "$parsedDate")
                                 ))
                         )))
-                        .append("isService", buildRegexMatch("$type", SERVICE_REGEX))
+                        .append("isService", buildIsServiceExpression())
                         .append("isDeposit", buildRegexMatch("$type", DEPOSIT_REGEX))
                 ),
                 new Document("$match", new Document()
@@ -234,7 +255,13 @@ public class FinancialSummaryService {
         );
 
         Map<String, Document> monthlyTxMap = new HashMap<>();
-        TreeSet<Integer> years = new TreeSet<>(Set.of(2024, 2025, 2026));
+        int currentYear = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE).getYear();
+        int startYear = Math.min(2024, currentYear - 2);
+        int endYear = currentYear + 1;
+        TreeSet<Integer> years = new TreeSet<>();
+        for (int y = startYear; y <= endYear; y++) {
+            years.add(y);
+        }
 
         AggregateIterable<Document> monthlyTxResults =
                 mongoTemplate.getCollection("transactions").aggregate(monthlyTxPipeline);
@@ -243,7 +270,7 @@ public class FinancialSummaryService {
             if (id == null) continue;
             int y = (int) toLong(id.get("year"));
             int m = (int) toLong(id.get("month"));
-            if (y <= 0 || m < 1 || m > 12) continue;
+            if (y < 1900 || y > 2200 || m < 1 || m > 12) continue;
             years.add(y);
             monthlyTxMap.put(y + "-" + m, doc);
         }
@@ -261,10 +288,46 @@ public class FinancialSummaryService {
                         .append("onError", null)
                         .append("onNull", null))
         ));
+        Document parsedCheckOut = new Document("$ifNull", Arrays.asList(
+                new Document("$dateFromString", new Document()
+                        .append("dateString", "$checkOut")
+                        .append("format", "%Y-%m-%d")
+                        .append("onError", null)
+                        .append("onNull", null)),
+                new Document("$dateFromString", new Document()
+                        .append("dateString", "$checkOut")
+                        .append("format", "%d/%m/%Y")
+                        .append("onError", null)
+                        .append("onNull", null))
+        ));
+        Document diffDaysExpr = new Document("$cond", Arrays.asList(
+                new Document("$and", Arrays.asList(
+                        new Document("$ne", Arrays.asList("$parsedCheckIn", null)),
+                        new Document("$ne", Arrays.asList("$parsedCheckOut", null))
+                )),
+                new Document("$dateDiff", new Document()
+                        .append("startDate", "$parsedCheckIn")
+                        .append("endDate", "$parsedCheckOut")
+                        .append("unit", "day")),
+                1
+        ));
+        Document rawEffectiveNightsExpr = new Document("$cond", Arrays.asList(
+                new Document("$gt", Arrays.asList(new Document("$ifNull", Arrays.asList("$nights", 0)), 0)),
+                "$nights",
+                new Document("$cond", Arrays.asList(
+                        new Document("$gt", Arrays.asList(diffDaysExpr, 0)),
+                        diffDaysExpr,
+                        1
+                ))
+        ));
+        Document clampedEffectiveNightsExpr = new Document("$min", Arrays.asList(
+                90,
+                new Document("$max", Arrays.asList(1, new Document("$toInt", rawEffectiveNightsExpr)))
+        ));
 
         Document facetStage = new Document("$facet", new Document()
                 .append("monthlyBookings", Arrays.asList(
-                        new Document("$match", new Document("status", new Document("$nin", INACTIVE_BOOKING_STATUSES))),
+                        new Document("$match", new Document("status", new Document("$nin", NON_STAY_BOOKING_STATUSES))),
                         new Document("$addFields", new Document("parsedCheckIn", parsedCheckIn)),
                         new Document("$match", new Document("parsedCheckIn", new Document("$ne", null))),
                         new Document("$group", new Document()
@@ -272,7 +335,27 @@ public class FinancialSummaryService {
                                         .append("year", new Document("$year", "$parsedCheckIn"))
                                         .append("month", new Document("$month", "$parsedCheckIn")))
                                 .append("bookings", new Document("$sum", 1L))
-                                .append("nights", new Document("$sum", new Document("$ifNull", Arrays.asList("$nights", 1L))))
+                        )
+                ))
+                .append("monthlyNights", Arrays.asList(
+                        new Document("$match", new Document("status", new Document("$nin", NON_STAY_BOOKING_STATUSES))),
+                        new Document("$addFields", new Document()
+                                .append("parsedCheckIn", parsedCheckIn)
+                                .append("parsedCheckOut", parsedCheckOut)),
+                        new Document("$match", new Document("parsedCheckIn", new Document("$ne", null))),
+                        new Document("$addFields", new Document("effectiveNights", clampedEffectiveNightsExpr)),
+                        new Document("$addFields", new Document("nightOffsets",
+                                new Document("$range", Arrays.asList(0, "$effectiveNights")))),
+                        new Document("$unwind", "$nightOffsets"),
+                        new Document("$addFields", new Document("stayDate", new Document("$dateAdd", new Document()
+                                .append("startDate", "$parsedCheckIn")
+                                .append("unit", "day")
+                                .append("amount", "$nightOffsets")))),
+                        new Document("$group", new Document()
+                                .append("_id", new Document()
+                                        .append("year", new Document("$year", "$stayDate"))
+                                        .append("month", new Document("$month", "$stayDate")))
+                                .append("nights", new Document("$sum", 1L))
                         )
                 ))
                 .append("depositHolding", Arrays.asList(
@@ -288,6 +371,7 @@ public class FinancialSummaryService {
         );
 
         Map<String, Document> monthlyBookingMap = new HashMap<>();
+        Map<String, Document> monthlyNightsMap = new HashMap<>();
         double totalDepositHolding = 0.0;
         long pendingDepositConfirmationCount = 0L;
 
@@ -302,9 +386,22 @@ public class FinancialSummaryService {
                     if (id == null) continue;
                     int y = (int) toLong(id.get("year"));
                     int m = (int) toLong(id.get("month"));
-                    if (y <= 0 || m < 1 || m > 12) continue;
+                    if (y < 1900 || y > 2200 || m < 1 || m > 12) continue;
                     years.add(y);
                     monthlyBookingMap.put(y + "-" + m, doc);
+                }
+            }
+
+            List<Document> monthlyNights = facetResult.getList("monthlyNights", Document.class);
+            if (monthlyNights != null) {
+                for (Document doc : monthlyNights) {
+                    Document id = doc.get("_id", Document.class);
+                    if (id == null) continue;
+                    int y = (int) toLong(id.get("year"));
+                    int m = (int) toLong(id.get("month"));
+                    if (y < 1900 || y > 2200 || m < 1 || m > 12) continue;
+                    years.add(y);
+                    monthlyNightsMap.put(y + "-" + m, doc);
                 }
             }
 
@@ -360,6 +457,7 @@ public class FinancialSummaryService {
                 String key = year + "-" + month;
                 Document txDoc = monthlyTxMap.get(key);
                 Document bkDoc = monthlyBookingMap.get(key);
+                Document nightsDoc = monthlyNightsMap.get(key);
 
                 double roomRev = txDoc != null ? toDouble(txDoc.get("roomRevenue")) : 0.0;
                 double serviceRev = txDoc != null ? toDouble(txDoc.get("serviceRevenue")) : 0.0;
@@ -367,7 +465,7 @@ public class FinancialSummaryService {
                 double total = txDoc != null ? toDouble(txDoc.get("total")) : 0.0;
                 long txCount = txDoc != null ? toLong(txDoc.get("txCount")) : 0L;
                 long bookings = bkDoc != null ? toLong(bkDoc.get("bookings")) : 0L;
-                long nights = bkDoc != null ? toLong(bkDoc.get("nights")) : 0L;
+                long nights = nightsDoc != null ? toLong(nightsDoc.get("nights")) : 0L;
 
                 int daysInMonth = YearMonth.of(year, month).lengthOfMonth();
                 int occ = roomCount > 0
@@ -516,6 +614,20 @@ public class FinancialSummaryService {
                 .pendingCount(0L)
                 .pendingAmount(0.0)
                 .build();
+    }
+
+    private static Document buildIsServiceExpression() {
+        Document normalizedCategory = new Document("$toUpper",
+                new Document("$trim", new Document("input",
+                        new Document("$ifNull", Arrays.asList("$category", "")))));
+        return new Document("$switch", new Document()
+                .append("branches", Arrays.asList(
+                        new Document("case", new Document("$eq", Arrays.asList(normalizedCategory, "SERVICE")))
+                                .append("then", true),
+                        new Document("case", new Document("$eq", Arrays.asList(normalizedCategory, "ROOM")))
+                                .append("then", false)
+                ))
+                .append("default", buildRegexMatch("$type", SERVICE_REGEX)));
     }
 
     private static Document buildRegexMatch(String fieldPath, String regex) {

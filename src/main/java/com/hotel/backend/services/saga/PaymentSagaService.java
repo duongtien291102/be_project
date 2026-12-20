@@ -120,6 +120,16 @@ public class PaymentSagaService {
         return transactionRepository.save(transaction);
     }
 
+    public double sumPendingTransactionAmount(String bookingId) {
+        if (bookingId == null || bookingId.isBlank()) {
+            return 0.0;
+        }
+        return transactionRepository.findByBookingId(bookingId).stream()
+                .filter(tx -> tx != null && "Chờ xác nhận".equals(tx.getStatus()))
+                .mapToDouble(tx -> tx.getAmount() != null ? Math.max(0.0, tx.getAmount()) : 0.0)
+                .sum();
+    }
+
     public int compensateCancelPendingTransactions(String bookingId) {
         if (bookingId == null || bookingId.isBlank()) {
             return 0;

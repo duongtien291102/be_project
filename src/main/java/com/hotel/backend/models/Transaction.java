@@ -28,6 +28,8 @@ public class Transaction {
     @NotBlank(message = "Loại/nội dung giao dịch không được để trống")
     private String type; // e.g. "Đặt cọc giữ phòng 50%", "Tiền phòng", "Thanh toán toàn bộ 100%"
 
+    private String category; // "SERVICE" (Dịch vụ / Minibar) or "ROOM" (Tiền phòng / Phụ thu)
+
     @NotBlank(message = "Phương thức thanh toán không được để trống")
     private String method; // "VietQR", "Tiền mặt", "Thẻ tín dụng"
 

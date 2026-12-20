@@ -855,9 +855,39 @@ public class BookingSagaOrchestrator {
                 : Math.max(0.0, newRoomPrice * nights);
         double newRemaining = Math.max(0.0, newTotal - paid);
 
+        double newDepositAmount;
+        if ("Đang giữ chỗ".equals(status)) {
+            String plan = booking.getPaymentPlan();
+            double oldDeposit = booking.getDepositAmount() != null ? Math.max(0.0, booking.getDepositAmount()) : 0.0;
+            if (BookingCommandService.PLAN_PREPAID_100.equalsIgnoreCase(plan)) {
+                newDepositAmount = newTotal;
+            } else if (BookingCommandService.PLAN_DEPOSIT_50.equalsIgnoreCase(plan)) {
+                newDepositAmount = Math.round(newTotal * 0.50);
+            } else if (BookingCommandService.PLAN_PAY_AT_HOTEL.equalsIgnoreCase(plan)) {
+                newDepositAmount = 0.0;
+            } else if (oldDeposit > 0.0 && currentTotal > 0.0) {
+                newDepositAmount = Math.min(newTotal, Math.round(newTotal * Math.min(1.0, oldDeposit / currentTotal)));
+            } else {
+                newDepositAmount = Math.min(newTotal, oldDeposit);
+            }
+        } else {
+            double pendingTxAmount = paymentSagaService.sumPendingTransactionAmount(bookingId);
+            if (pendingTxAmount > 0.0) {
+                newDepositAmount = Math.min(newTotal, paid + pendingTxAmount);
+            } else {
+                newDepositAmount = paid;
+                if (paid <= 0.0) {
+                    booking.setDepositMethod(BookingCommandService.METHOD_PAY_AT_HOTEL);
+                    booking.setPaymentPlan(BookingCommandService.PLAN_PAY_AT_HOTEL);
+                    booking.setGuaranteeType(BookingCommandService.GUARANTEE_NON_GUARANTEED);
+                }
+            }
+        }
+
         booking.setRoomId(targetRoom.getId());
         booking.setRoomName(targetRoom.getName());
         booking.setTotalAmount(newTotal);
+        booking.setDepositAmount(newDepositAmount);
         booking.setRemainingAmount(newRemaining);
         Booking saved = bookingRepository.save(booking);
         recordStep(saga, "UPDATE_BOOKING_ROOM", "FORWARD", "SUCCESS",
