@@ -31,6 +31,7 @@ import org.springframework.stereotype.Service;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -51,6 +52,11 @@ public class BookingSagaOrchestrator {
     private static final int MAX_CONCURRENT_HELD_NIGHTS_PER_IP = 10;
     private static final int MAX_HOURLY_ATTEMPTS_PER_IP = 20;
     private static final int MAX_ACTIVE_NON_GUARANTEED_BOOKINGS_PER_USER = 2;
+    private static final long PENDING_VERIFICATION_HOLD_HOURS = 24L;
+    private static final DateTimeFormatter HOTEL_DATE_TIME_FORMATTER =
+            DateTimeFormatter.ofPattern("HH:mm:ss dd/MM/yyyy").withZone(RoomAvailabilityService.HOTEL_ZONE);
+    private static final String CUSTOMER_PENDING_VERIFICATION_STEP_NAME =
+            "Cập nhật trạng thái đơn sang Chờ xác nhận thanh toán";
 
     private final RoomRepository roomRepository;
     private final BookingRepository bookingRepository;
@@ -285,7 +291,8 @@ public class BookingSagaOrchestrator {
             throw new BookingConflictException(queueDecision.rejectionMessage(), payload);
         }
 
-        Instant holdExpiresAt = isVietQrHold ? now.plusSeconds(effectiveHoldTtl) : null;
+        Instant sagaStartedAt = Instant.now();
+        Instant holdExpiresAt = isVietQrHold ? sagaStartedAt.plusSeconds(effectiveHoldTtl) : null;
         BookingSaga saga = BookingSaga.builder()
                 .id(sagaId)
                 .sagaType("CREATE_BOOKING")
@@ -297,8 +304,8 @@ public class BookingSagaOrchestrator {
                 .status("STARTED")
                 .currentStep("LOCK_INVENTORY")
                 .steps(new ArrayList<>())
-                .createdAt(now)
-                .updatedAt(now)
+                .createdAt(sagaStartedAt)
+                .updatedAt(sagaStartedAt)
                 .build();
         saga = bookingSagaRepository.save(saga);
 
@@ -342,7 +349,10 @@ public class BookingSagaOrchestrator {
                     "Khởi tạo bước thanh toán (simulatePaymentFailure=" + simulatePaymentFailure + ")");
             paymentSagaService.initializePaymentStep(savedBooking, simulatePaymentFailure);
             recordStep(saga, "INITIALIZE_PAYMENT", "FORWARD", "COMPLETED",
-                    isVietQrHold ? "Đang chờ khách hàng thanh toán VietQR trong " + holdTtlSeconds + " giây" : "Hoàn tất khởi tạo thanh toán");
+                    isVietQrHold
+                            ? "Đang chờ khách hàng thanh toán VietQR trong " + formatHoldDuration(effectiveHoldTtl)
+                                    + " (hạn đến " + formatHotelDateTime(holdExpiresAt) + ")"
+                            : "Hoàn tất khởi tạo thanh toán");
         } catch (Exception ex) {
             recordStep(saga, failingStep, "FORWARD", "FAILED", ex.getMessage());
             saga.setStatus("COMPENSATING");
@@ -399,7 +409,7 @@ public class BookingSagaOrchestrator {
 
         if (isVietQrHold) {
             recordHoldAttempt(userId, clientIp, room.getId(), checkInDate.toString(), checkOutDate.toString(),
-                    savedBooking.getId(), "SUCCESS", "Giữ chỗ thành công", trustScore, Instant.now());
+                    savedBooking.getId(), "SUCCESS", "Giữ chỗ thành công (" + formatHoldDuration(effectiveHoldTtl) + ")", trustScore, Instant.now());
         }
         waitlistService.markConvertedIfPresent(room.getId(), checkInDate.toString(), checkOutDate.toString(), userId);
 
@@ -485,6 +495,9 @@ public class BookingSagaOrchestrator {
             recordStep(saga, "CONFIRM_PAYMENT_TX", "FORWARD", "COMPLETED",
                     "Đã tạo giao dịch " + savedTx.getId());
 
+            String updateStatusStepName = isStaff
+                    ? "UPDATE_BOOKING_STATUS"
+                    : CUSTOMER_PENDING_VERIFICATION_STEP_NAME;
             if (isStaff) {
                 recordStep(saga, "CONFIRM_LOCKS", "FORWARD", "STARTED",
                         "Chuyển toàn bộ room-night locks sang CONFIRMED");
@@ -492,19 +505,19 @@ public class BookingSagaOrchestrator {
                 recordStep(saga, "CONFIRM_LOCKS", "FORWARD", "COMPLETED",
                         "Đã chốt các đêm phòng sang trạng thái CONFIRMED");
 
-                recordStep(saga, "UPDATE_BOOKING_STATUS", "FORWARD", "STARTED",
+                recordStep(saga, updateStatusStepName, "FORWARD", "STARTED",
                         "Chuyển đơn đặt phòng sang trạng thái Chờ check-in");
                 booking.setStatus("Chờ check-in");
                 booking.setHoldExpiresAt(null);
             } else {
-                Instant extendedExpiry = Instant.now().plus(60, ChronoUnit.MINUTES);
+                Instant extendedExpiry = Instant.now().plus(PENDING_VERIFICATION_HOLD_HOURS, ChronoUnit.HOURS);
                 recordStep(saga, "EXTEND_HOLD_LOCK", "FORWARD", "STARTED",
-                        "Gia hạn giữ chỗ HOLD thêm 60 phút chờ nhân viên xác nhận giao dịch VietQR");
+                        "Gia hạn giữ chỗ HOLD thêm " + PENDING_VERIFICATION_HOLD_HOURS + " giờ chờ nhân viên xác nhận giao dịch VietQR");
                 inventoryLockService.extendHoldExpiry(bookingId, extendedExpiry);
                 recordStep(saga, "EXTEND_HOLD_LOCK", "FORWARD", "COMPLETED",
-                        "Đã gia hạn HOLD thêm 60 phút đến " + extendedExpiry);
+                        "Đã gia hạn giữ chỗ HOLD thêm " + PENDING_VERIFICATION_HOLD_HOURS + " giờ đến " + formatHotelDateTime(extendedExpiry));
 
-                recordStep(saga, "UPDATE_BOOKING_STATUS", "FORWARD", "STARTED",
+                recordStep(saga, updateStatusStepName, "FORWARD", "STARTED",
                         "Chuyển đơn đặt phòng sang trạng thái Chờ xác nhận thanh toán");
                 int nextExtensions = (booking.getHoldExtensionCount() != null ? booking.getHoldExtensionCount() : 0) + 1;
                 booking.setHoldExtensionCount(nextExtensions);
@@ -512,7 +525,7 @@ public class BookingSagaOrchestrator {
                 booking.setHoldExpiresAt(extendedExpiry);
             }
             Booking savedBooking = bookingRepository.save(booking);
-            recordStep(saga, "UPDATE_BOOKING_STATUS", "FORWARD", "COMPLETED",
+            recordStep(saga, updateStatusStepName, "FORWARD", "COMPLETED",
                     "Đã cập nhật trạng thái đơn " + bookingId + " thành " + savedBooking.getStatus());
 
             recordStep(saga, "SYNC_ROOM_STATUS", "FORWARD", "STARTED", "Đồng bộ trạng thái phòng hôm nay");
@@ -525,6 +538,16 @@ public class BookingSagaOrchestrator {
             saga.setStatus("COMPLETED");
             saga.setUpdatedAt(Instant.now());
             bookingSagaRepository.save(saga);
+
+            resolveAwaitingCreateBookingSagas(
+                    bookingId,
+                    "COMPLETED",
+                    null,
+                    "CONFIRM_PAYMENT",
+                    "FORWARD",
+                    "COMPLETED",
+                    "Đã hoàn tất xác nhận thanh toán qua Saga " + saga.getId()
+                            + " (trạng thái đơn: " + savedBooking.getStatus() + ")");
 
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("booking", savedBooking);
@@ -561,6 +584,15 @@ public class BookingSagaOrchestrator {
         if ("Đã hủy".equals(booking.getStatus()) || "Hết hạn giữ chỗ".equals(booking.getStatus())) {
             inventoryLockService.releaseRoomNights(bookingId);
             roomAvailabilityService.recomputeTodayRoomStatus(booking.getRoomId());
+            resolveAwaitingCreateBookingSagas(
+                    bookingId,
+                    "COMPENSATED",
+                    reason,
+                    "CANCEL_BOOKING_RECORD",
+                    "COMPENSATE",
+                    "COMPENSATED",
+                    "Đơn đã ở trạng thái " + booking.getStatus()
+                            + (reason != null && !reason.isBlank() ? ": " + reason : ""));
             return booking;
         }
 
@@ -605,6 +637,17 @@ public class BookingSagaOrchestrator {
         saga.setFailureReason(reason);
         saga.setUpdatedAt(Instant.now());
         bookingSagaRepository.save(saga);
+
+        resolveAwaitingCreateBookingSagas(
+                bookingId,
+                "COMPENSATED",
+                reason,
+                "CANCEL_BOOKING_RECORD",
+                "COMPENSATE",
+                "COMPENSATED",
+                (isExpired ? "Hết hạn giữ chỗ qua Saga " : "Hủy đơn đặt phòng qua Saga ")
+                        + saga.getId()
+                        + (reason != null && !reason.isBlank() ? ": " + reason : ""));
 
         return finalBooking;
     }
@@ -656,15 +699,16 @@ public class BookingSagaOrchestrator {
             }
             Booking saved = bookingRepository.save(booking);
 
-            if (saved.getRoomId() != null) {
-                roomRepository.findById(saved.getRoomId()).ifPresent(room -> {
-                    room.setStatus("Đang thuê");
-                    room.setCurrentGuest(saved.getCustomerName());
-                    room.setUpdatedAt(Instant.now());
-                    Room savedRoom = roomRepository.save(room);
-                    broadcastRoomUpdated(savedRoom);
-                });
-            }
+            roomAvailabilityService.recomputeTodayRoomStatus(saved.getRoomId(), true);
+
+            resolveAwaitingCreateBookingSagas(
+                    bookingId,
+                    "COMPLETED",
+                    null,
+                    "CONFIRM_PAYMENT",
+                    "FORWARD",
+                    "COMPLETED",
+                    "Đơn đặt phòng đã check-in");
 
             broadcastBookingEvent("BOOKING_UPDATED", saved);
             return saved;
@@ -689,6 +733,15 @@ public class BookingSagaOrchestrator {
                 });
             }
 
+            resolveAwaitingCreateBookingSagas(
+                    bookingId,
+                    "COMPLETED",
+                    null,
+                    "CONFIRM_PAYMENT",
+                    "FORWARD",
+                    "COMPLETED",
+                    "Đơn đặt phòng đã hoàn thành");
+
             broadcastBookingEvent("BOOKING_UPDATED", saved);
             return saved;
         }
@@ -698,6 +751,16 @@ public class BookingSagaOrchestrator {
             applyStaffPaymentFields(booking, total, paidAmount, remainingAmount);
         }
         Booking saved = bookingRepository.save(booking);
+        if ("Chờ check-in".equals(status)) {
+            resolveAwaitingCreateBookingSagas(
+                    bookingId,
+                    "COMPLETED",
+                    null,
+                    "CONFIRM_PAYMENT",
+                    "FORWARD",
+                    "COMPLETED",
+                    "Đơn đặt phòng đã chuyển sang trạng thái Chờ check-in");
+        }
         roomAvailabilityService.recomputeTodayRoomStatus(saved.getRoomId());
         broadcastBookingEvent("BOOKING_UPDATED", saved);
         return saved;
@@ -800,7 +863,7 @@ public class BookingSagaOrchestrator {
         recordStep(saga, "UPDATE_BOOKING_ROOM", "FORWARD", "SUCCESS",
                 "Chuyển đơn " + bookingId + " từ phòng " + oldRoomId + " sang phòng " + trimmedTargetId);
 
-        if ("Đã check-in".equals(status)) {
+        if ("Đã check-in".equals(status) && roomAvailabilityService.rangeIncludesToday(checkIn, checkOut)) {
             if (oldRoom != null) {
                 oldRoom.setStatus("Đang dọn");
                 oldRoom.setCurrentGuest(null);
@@ -838,6 +901,56 @@ public class BookingSagaOrchestrator {
         } else if (remainingAmount != null) {
             booking.setRemainingAmount(Math.max(0.0, Math.min(remainingAmount, total)));
         }
+    }
+
+    private void resolveAwaitingCreateBookingSagas(
+            String bookingId,
+            String targetStatus,
+            String failureReason,
+            String stepName,
+            String action,
+            String stepStatus,
+            String detail) {
+        if (bookingId == null || bookingId.isBlank()) {
+            return;
+        }
+        List<BookingSaga> bookingSagas = bookingSagaRepository.findByBookingIdOrderByCreatedAtDesc(bookingId);
+        Instant now = Instant.now();
+        for (BookingSaga origin : bookingSagas) {
+            if ("CREATE_BOOKING".equals(origin.getSagaType()) && "AWAITING_PAYMENT".equals(origin.getStatus())) {
+                if (origin.getSteps() == null) {
+                    origin.setSteps(new ArrayList<>());
+                }
+                origin.getSteps().add(BookingSaga.SagaStepLog.builder()
+                        .stepName(stepName)
+                        .action(action)
+                        .status(stepStatus)
+                        .detail(detail)
+                        .timestamp(now)
+                        .build());
+                origin.setCurrentStep(stepName);
+                origin.setStatus(targetStatus);
+                if (failureReason != null && !failureReason.isBlank()) {
+                    origin.setFailureReason(failureReason);
+                }
+                origin.setUpdatedAt(now);
+                bookingSagaRepository.save(origin);
+            }
+        }
+    }
+
+    private String formatHotelDateTime(Instant instant) {
+        return instant == null ? "" : HOTEL_DATE_TIME_FORMATTER.format(instant);
+    }
+
+    private String formatHoldDuration(long ttlSeconds) {
+        if (ttlSeconds >= 60 && ttlSeconds % 60 == 0) {
+            return ttlSeconds + " giây (" + (ttlSeconds / 60) + " phút)";
+        }
+        if (ttlSeconds >= 60) {
+            return ttlSeconds + " giây (" + (ttlSeconds / 60) + " phút " + (ttlSeconds % 60) + " giây)";
+        }
+        return ttlSeconds + " giây";
     }
 
     private void recordStep(BookingSaga saga, String stepName, String action, String status, String detail) {

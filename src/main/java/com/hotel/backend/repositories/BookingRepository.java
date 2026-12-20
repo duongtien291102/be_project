@@ -23,6 +23,8 @@ public interface BookingRepository extends MongoRepository<Booking, String> {
 
     List<Booking> findByRoomIdAndStatusIn(String roomId, Collection<String> statuses);
     long countByUserIdAndStatusIn(String userId, Collection<String> statuses);
+    long countByStatus(String status);
+    long countByStatusIn(Collection<String> statuses);
     List<Booking> findByStatusIn(Collection<String> statuses);
     List<Booking> findByStatusAndHoldExpiresAtBefore(String status, Instant now);
     Optional<Booking> findByIdempotencyKey(String idempotencyKey);

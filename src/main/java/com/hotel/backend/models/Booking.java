@@ -8,6 +8,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
+import org.springframework.data.annotation.Transient;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
@@ -87,4 +88,13 @@ public class Booking {
     private String cancelReason;
     private Instant cancelledAt;
     private Integer guestCount;
+
+    @Transient
+    private String profileCccdFront;
+
+    @Transient
+    private String profileCccdBack;
+
+    @Transient
+    private Boolean cccdFromProfile;
 }

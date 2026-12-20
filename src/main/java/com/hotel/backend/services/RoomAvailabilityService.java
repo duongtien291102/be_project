@@ -352,12 +352,14 @@ public class RoomAvailabilityService {
                 })
                 .toList();
 
-        List<Booking> pool = coveringToday.isEmpty() ? checkedInList : coveringToday;
+        if (coveringToday.isEmpty()) {
+            return null;
+        }
         Comparator<Booking> latestFirst = Comparator
                 .comparing((Booking b) -> parseLocalDate(b.getCheckIn()), Comparator.nullsLast(Comparator.reverseOrder()))
                 .thenComparing(Booking::getCreatedAtInstant, Comparator.nullsLast(Comparator.reverseOrder()))
                 .thenComparing(Booking::getId, Comparator.nullsLast(Comparator.reverseOrder()));
-        return pool.stream().min(latestFirst).orElse(null);
+        return coveringToday.stream().min(latestFirst).orElse(null);
     }
 
     private List<RoomNightLock> mergeTodayConfirmedLockIfMissing(
@@ -383,9 +385,10 @@ public class RoomAvailabilityService {
         for (Booking booking : activeBookings) {
             String status = booking.getStatus();
             boolean isConfirmedPending = "Chờ check-in".equals(status);
-            boolean isActiveHold = ("Đang giữ chỗ".equals(status) || "Chờ xác nhận thanh toán".equals(status))
+            boolean isPendingVerification = "Chờ xác nhận thanh toán".equals(status);
+            boolean isActiveHold = "Đang giữ chỗ".equals(status)
                     && (booking.getHoldExpiresAt() == null || !booking.getHoldExpiresAt().isBefore(now));
-            if (!isConfirmedPending && !isActiveHold) {
+            if (!isConfirmedPending && !isPendingVerification && !isActiveHold) {
                 continue;
             }
             LocalDate checkIn = parseLocalDate(booking.getCheckIn());
