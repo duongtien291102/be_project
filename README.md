@@ -26,7 +26,11 @@ Hệ thống Backend API quản lý khách sạn và phân quyền bảo mật n
 
 ### Tài Khoản SysAdmin:
 - **Tên đăng nhập:** `sysadmin`
-- **Mật khẩu:** `Sysadmin@123`
+- **Mật khẩu:** Cấu hình qua biến môi trường `SYSADMIN_PASSWORD` trong file `be_project/.env` (tham khảo `be_project/.env.example`):
+  - Không hardcode mật khẩu trong mã nguồn và không dùng mật khẩu yếu (như `123456`); không commit file `.env` lên Git.
+  - Nên đặt `SYSADMIN_PASSWORD` mạnh (tối thiểu 8 ký tự, khuyến nghị gồm chữ hoa, chữ thường, số và ký tự đặc biệt).
+  - Nếu để trống `SYSADMIN_PASSWORD` khi khởi tạo lần đầu, `DataInitializer` sẽ tự sinh mật khẩu ngẫu nhiên (UUID) và ghi cảnh báo trong log.
+  - Nếu tài khoản `sysadmin` đã tồn tại trong MongoDB, việc thay đổi `SYSADMIN_PASSWORD` trong `.env` sẽ không tự ghi đè mật khẩu cũ.
 - **Email:** `sysadmin@grandhotel.vn`
 - **Vai trò:** `ROLE_SYSADMIN`, `ROLE_ADMIN`
 - **Quyền hạn:** Toàn quyền quản trị, trao quyền cho các role và tài khoản khác.
@@ -48,7 +52,7 @@ Hệ thống Backend API quản lý khách sạn và phân quyền bảo mật n
 ```json
 {
   "usernameOrEmail": "sysadmin",
-  "password": "Sysadmin@123"
+  "password": "<SYSADMIN_PASSWORD>"
 }
 ```
 - **Phản hồi:** Trả về JWT token, thông tin người dùng và danh sách quyền hạn hiệu lực (effective permissions).
