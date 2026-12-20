@@ -2,6 +2,9 @@ package com.hotel.backend.controllers;
 
 import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.ApiResponse;
+import com.hotel.backend.dto.BookingStatusUpdateRequest;
+import com.hotel.backend.dto.FinancialSummaryDto;
+import com.hotel.backend.dto.PagedResponseDto;
 import com.hotel.backend.dto.RoomAvailabilityDto;
 import com.hotel.backend.dto.RoomCalendarDto;
 import com.hotel.backend.dto.StaffRequest;
@@ -20,6 +23,7 @@ import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.repositories.TransactionRepository;
 import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.services.AuditLogService;
+import com.hotel.backend.services.FinancialSummaryService;
 import com.hotel.backend.services.HoldCircuitBreakerService;
 import com.hotel.backend.services.RealtimeNotificationService;
 import com.hotel.backend.services.RoomAvailabilityService;
@@ -48,6 +52,8 @@ import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.Comparator;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +68,15 @@ import java.util.stream.Collectors;
 public class PublicApiController {
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final Set<String> PROTECTED_SYSTEM_ROLES = Set.of(
+            "ROLE_SYSADMIN",
+            "ROLE_ADMIN",
+            "ROLE_MANAGER",
+            "ROLE_RECEPTIONIST",
+            "ROLE_CASHIER",
+            "ROLE_HOUSEKEEPING",
+            "ROLE_USER"
+    );
 
     private final RoomRepository roomRepository;
     private final BookingRepository bookingRepository;
@@ -75,6 +90,7 @@ public class PublicApiController {
     private final BookingSagaOrchestrator bookingSagaOrchestrator;
     private final InventoryLockService inventoryLockService;
     private final AuditLogService auditLogService;
+    private final FinancialSummaryService financialSummaryService;
     private final WaitlistService waitlistService;
     private final HoldCircuitBreakerService holdCircuitBreakerService;
 
@@ -213,6 +229,27 @@ public class PublicApiController {
                 .build();
     }
 
+    private String formatVnd(Double amount) {
+        return AuditLogService.formatVnd(amount);
+    }
+
+    private boolean isConfirmedTransaction(Transaction tx) {
+        return tx != null
+                && !"Chờ xác nhận".equals(tx.getStatus())
+                && !"Chờ thanh toán".equals(tx.getStatus())
+                && !"Đã hủy".equals(tx.getStatus());
+    }
+
+    private double calculateConfirmedTransactionsPaid(String bookingId) {
+        if (bookingId == null || bookingId.isBlank()) {
+            return 0.0;
+        }
+        return transactionRepository.findByBookingId(bookingId).stream()
+                .filter(this::isConfirmedTransaction)
+                .mapToDouble(tx -> tx.getAmount() != null ? Math.max(0.0, tx.getAmount()) : 0.0)
+                .sum();
+    }
+
     private List<Booking> sortBookingsNewestFirst(List<Booking> list) {
         Comparator<Booking> cmp = Comparator
                 .comparing(Booking::getCreatedAtInstant, Comparator.nullsLast(Comparator.reverseOrder()))
@@ -342,6 +379,80 @@ public class PublicApiController {
         return ResponseEntity.ok(ApiResponse.ok("Đã xóa phòng thành công", null));
     }
 
+    private boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private void enrichBookingsWithProfileCccd(List<Booking> bookings) {
+        if (bookings == null || bookings.isEmpty()) {
+            return;
+        }
+        Set<String> userIds = new HashSet<>();
+        for (Booking b : bookings) {
+            if (b != null && (isBlank(b.getCccdFront()) || isBlank(b.getCccdBack())) && !isBlank(b.getUserId())) {
+                userIds.add(b.getUserId().trim());
+            }
+        }
+        Map<String, User> usersById = new HashMap<>();
+        if (!userIds.isEmpty()) {
+            for (User u : userRepository.findAllById(userIds)) {
+                if (u != null && !isBlank(u.getId())) {
+                    usersById.put(u.getId().trim(), u);
+                }
+            }
+        }
+        Map<String, User> usersByUsername = new HashMap<>();
+        Map<String, User> usersByCccd = new HashMap<>();
+        Set<String> missingUsernames = new HashSet<>();
+        Set<String> missingCccds = new HashSet<>();
+
+        for (Booking b : bookings) {
+            if (b == null || (!isBlank(b.getCccdFront()) && !isBlank(b.getCccdBack()))) {
+                continue;
+            }
+            User matched = !isBlank(b.getUserId()) ? usersById.get(b.getUserId().trim()) : null;
+            if (matched == null && !isBlank(b.getUsername())) {
+                String uname = b.getUsername().trim();
+                if (!usersByUsername.containsKey(uname) && !missingUsernames.contains(uname)) {
+                    User found = userRepository.findByUsername(uname).orElse(null);
+                    if (found != null) {
+                        usersByUsername.put(uname, found);
+                    } else {
+                        missingUsernames.add(uname);
+                    }
+                }
+                matched = usersByUsername.get(uname);
+            }
+            if (matched == null && !isBlank(b.getCccd())) {
+                String cccd = b.getCccd().trim();
+                if (!usersByCccd.containsKey(cccd) && !missingCccds.contains(cccd)) {
+                    List<User> foundList = userRepository.findAllByCccd(cccd);
+                    if (foundList != null && foundList.size() == 1) {
+                        usersByCccd.put(cccd, foundList.get(0));
+                    } else {
+                        missingCccds.add(cccd);
+                    }
+                }
+                matched = usersByCccd.get(cccd);
+            }
+            if (matched == null) {
+                continue;
+            }
+            boolean usedProfile = false;
+            if (isBlank(b.getCccdFront()) && !isBlank(matched.getCccdFront())) {
+                b.setProfileCccdFront(matched.getCccdFront());
+                usedProfile = true;
+            }
+            if (isBlank(b.getCccdBack()) && !isBlank(matched.getCccdBack())) {
+                b.setProfileCccdBack(matched.getCccdBack());
+                usedProfile = true;
+            }
+            if (usedProfile) {
+                b.setCccdFromProfile(true);
+            }
+        }
+    }
+
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/bookings")
     public ResponseEntity<ApiResponse<List<Booking>>> getBookings(
@@ -353,8 +464,10 @@ public class PublicApiController {
         var pageable = PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAtInstant"));
 
         if (isStaffBookingHandler(currentUser)) {
-            List<Booking> list = bookingRepository.findAllByOrderByCreatedAtInstantDesc(pageable).getContent();
-            return ResponseEntity.ok(ApiResponse.ok(sortBookingsNewestFirst(list)));
+            List<Booking> list = sortBookingsNewestFirst(
+                    bookingRepository.findAllByOrderByCreatedAtInstantDesc(pageable).getContent());
+            enrichBookingsWithProfileCccd(list);
+            return ResponseEntity.ok(ApiResponse.ok(list));
         }
 
         List<Booking> ownBookings = bookingRepository.findByUserIdOrderByCreatedAtInstantDesc(currentUser.getId(), pageable)
@@ -375,8 +488,23 @@ public class PublicApiController {
         boolean effectiveSimulateFailure = simulatePaymentFailure
                 && hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN");
         String clientIp = httpRequest != null ? httpRequest.getRemoteAddr() : null;
+        boolean isIdempotentReplay = idempotencyKey != null && !idempotencyKey.isBlank()
+                && bookingRepository.findByIdempotencyKey(idempotencyKey.trim()).isPresent();
         Booking saved = bookingSagaOrchestrator.createBookingWithSaga(
                 booking, currentUser, isStaff, idempotencyKey, effectiveSimulateFailure, clientIp, captchaToken);
+        if (!isIdempotentReplay) {
+            auditLogService.log(
+                    "CREATE_BOOKING",
+                    "BOOKING",
+                    saved.getId(),
+                    "Tạo đơn đặt phòng " + saved.getId()
+                            + " · Phòng " + saved.getRoomId()
+                            + " (" + saved.getCheckIn() + " → " + saved.getCheckOut() + ")"
+                            + " · Khách: " + saved.getCustomerName()
+                            + " · Tổng: " + formatVnd(saved.getTotalAmount())
+                            + " [" + saved.getStatus() + "]"
+            );
+        }
         String message = "Đặt phòng thành công";
         if ("Đang giữ chỗ".equals(saved.getStatus())) {
             long remainingSeconds = saved.getHoldExpiresAt() != null
@@ -405,6 +533,8 @@ public class PublicApiController {
             @RequestParam String status,
             @RequestParam(required = false) Double paidAmount,
             @RequestParam(required = false) Double remainingAmount,
+            @RequestParam(required = false) Double minibar,
+            @RequestBody(required = false) BookingStatusUpdateRequest body,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         return bookingRepository.findById(id).map(booking -> {
             boolean isStaff = isStaffBookingHandler(currentUser);
@@ -431,14 +561,71 @@ public class PublicApiController {
                 }
             }
 
-            Booking updated = bookingSagaOrchestrator.transitionBookingStatus(
-                    id, status, paidAmount, remainingAmount, isStaff);
+            String currentStatus = booking.getStatus();
+            if (status == null || status.isBlank()) {
+                throw new IllegalArgumentException("Trạng thái đích không được để trống.");
+            }
+            if ("Đã hủy".equals(currentStatus)
+                    || "Hết hạn giữ chỗ".equals(currentStatus)
+                    || "Đã hoàn thành".equals(currentStatus)) {
+                throw new IllegalStateException(
+                        "Đơn đặt phòng đang ở trạng thái kết thúc '" + currentStatus + "', không thể chuyển sang '" + status + "'.");
+            }
+            if ("Đã hoàn thành".equals(status) && !"Đã check-in".equals(currentStatus)) {
+                throw new IllegalStateException(
+                        "Chỉ có thể hoàn thành (check-out) đơn đang ở trạng thái 'Đã check-in' (hiện tại: '" + currentStatus + "').");
+            }
+            if ("Đã check-in".equals(status)
+                    && !"Chờ check-in".equals(currentStatus)
+                    && !"Chờ xác nhận thanh toán".equals(currentStatus)) {
+                throw new IllegalStateException(
+                        "Chỉ có thể check-in đơn đang ở trạng thái 'Chờ check-in' hoặc 'Chờ xác nhận thanh toán' (hiện tại: '" + currentStatus + "').");
+            }
+
+            Double effectiveMinibar = minibar != null ? minibar : (body != null ? body.getMinibar() : null);
+            if (effectiveMinibar != null) {
+                if (!isStaff) {
+                    throw new AccessDeniedException("Chỉ nhân viên mới được phép cập nhật phí minibar.");
+                }
+                if (!Double.isFinite(effectiveMinibar) || effectiveMinibar < 0.0) {
+                    throw new IllegalArgumentException("Phí minibar không hợp lệ (không được âm).");
+                }
+            }
+
+            Booking updated;
+            if ("Đã hủy".equals(status)) {
+                updated = bookingSagaOrchestrator.transitionBookingStatus(id, status, null, null, isStaff);
+            } else {
+                double oldMinibar = booking.getMinibar() != null ? Math.max(0.0, booking.getMinibar()) : 0.0;
+                double oldTotal = booking.getTotalAmount() != null ? Math.max(0.0, booking.getTotalAmount()) : 0.0;
+                double recomputedTotal = oldTotal;
+                if (isStaff && effectiveMinibar != null) {
+                    double baseTotal = Math.max(0.0, oldTotal - oldMinibar);
+                    recomputedTotal = baseTotal + effectiveMinibar;
+                    booking.setMinibar(effectiveMinibar);
+                    booking.setTotalAmount(recomputedTotal);
+                    bookingRepository.save(booking);
+                }
+
+                // Server-side recalculation: never trust client-supplied paidAmount / remainingAmount
+                double confirmedTxPaid = calculateConfirmedTransactionsPaid(id);
+                double existingPaid = booking.getPaidAmount() != null ? Math.max(0.0, booking.getPaidAmount()) : 0.0;
+                double serverPaid = Math.min(recomputedTotal, Math.max(existingPaid, confirmedTxPaid));
+                double serverRemaining = Math.max(0.0, recomputedTotal - serverPaid);
+
+                updated = bookingSagaOrchestrator.transitionBookingStatus(
+                        id, status, serverPaid, serverRemaining, isStaff);
+            }
+
+            String minibarSuffix = (effectiveMinibar != null && effectiveMinibar > 0)
+                    ? " · Minibar: " + formatVnd(effectiveMinibar)
+                    : "";
             auditLogService.log(
                     "UPDATE_BOOKING_STATUS",
                     "BOOKING",
                     id,
                     "Đổi trạng thái đơn " + id + " (Phòng " + booking.getRoomId() + "): "
-                            + booking.getStatus() + " → " + status
+                            + currentStatus + " → " + status + minibarSuffix
             );
             return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái thành công", updated));
         }).orElse(ResponseEntity.notFound().build());
@@ -511,6 +698,26 @@ public class PublicApiController {
         return ResponseEntity.ok(ApiResponse.ok(list));
     }
 
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_CASHIER', 'manage_finances', 'view_revenue')")
+    @GetMapping("/transactions/summary")
+    public ResponseEntity<ApiResponse<FinancialSummaryDto>> getTransactionsSummary() {
+        return ResponseEntity.ok(ApiResponse.ok(financialSummaryService.getFinancialSummary()));
+    }
+
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_CASHIER', 'manage_finances', 'view_revenue')")
+    @GetMapping("/transactions/paged")
+    public ResponseEntity<ApiResponse<PagedResponseDto<Transaction>>> getTransactionsPaged(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size,
+            @RequestParam(required = false) String method,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) Integer year,
+            @RequestParam(required = false) Integer month,
+            @RequestParam(required = false) String search) {
+        return ResponseEntity.ok(ApiResponse.ok(
+                financialSummaryService.getPagedTransactions(page, size, method, status, year, month, search)));
+    }
+
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_RECEPTIONIST', 'ROLE_CASHIER', 'manage_finances', 'room_checkin_checkout')")
     @PutMapping("/transactions/{id}/confirm")
     public ResponseEntity<ApiResponse<Transaction>> confirmTransaction(
@@ -572,7 +779,7 @@ public class PublicApiController {
                     savedTx.getId(),
                     "Duyệt giao dịch " + savedTx.getId()
                             + (savedTx.getBookingId() != null ? " (Đơn " + savedTx.getBookingId() + ")" : "")
-                            + " · " + savedTx.getAmount() + " ₫"
+                            + " · " + formatVnd(savedTx.getAmount())
             );
 
             return ResponseEntity.ok(ApiResponse.ok("Đã xác nhận nhận tiền cọc thành công", savedTx));
@@ -623,6 +830,19 @@ public class PublicApiController {
             tx.setCreatedAtInstant(Instant.now());
         }
         Transaction saved = transactionRepository.save(tx);
+        if (isConfirmedTransaction(saved) && !isBlank(saved.getBookingId())) {
+            bookingRepository.findById(saved.getBookingId().trim()).ifPresent(linkedBooking -> {
+                double total = linkedBooking.getTotalAmount() != null ? Math.max(0.0, linkedBooking.getTotalAmount()) : 0.0;
+                double existingPaid = linkedBooking.getPaidAmount() != null ? Math.max(0.0, linkedBooking.getPaidAmount()) : 0.0;
+                double confirmedTxPaid = calculateConfirmedTransactionsPaid(linkedBooking.getId());
+                if (confirmedTxPaid > existingPaid) {
+                    double nextPaid = Math.min(total, confirmedTxPaid);
+                    linkedBooking.setPaidAmount(nextPaid);
+                    linkedBooking.setRemainingAmount(Math.max(0.0, total - nextPaid));
+                    bookingRepository.save(linkedBooking);
+                }
+            });
+        }
         Map<String, Object> txPayload = new LinkedHashMap<>();
         txPayload.put("id", saved.getId());
         txPayload.put("bookingId", saved.getBookingId());
@@ -637,7 +857,7 @@ public class PublicApiController {
                 "CREATE_TRANSACTION",
                 "TRANSACTION",
                 saved.getId(),
-                "Tạo giao dịch " + saved.getType() + " · " + saved.getAmount() + " ₫ (" + saved.getMethod() + ")"
+                "Tạo giao dịch " + saved.getType() + " · " + formatVnd(saved.getAmount()) + " (" + saved.getMethod() + ")"
         );
         return ResponseEntity.ok(ApiResponse.ok("Tạo giao dịch thu chi thành công", saved));
     }
@@ -663,7 +883,7 @@ public class PublicApiController {
         return new ArrayList<>(deduped.values());
     }
 
-    @PreAuthorize("isAuthenticated()")
+    @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'view_staff', 'manage_staff', 'config_permissions')")
     @GetMapping("/roles")
     public ResponseEntity<ApiResponse<List<Role>>> getRoles() {
         return ResponseEntity.ok(ApiResponse.ok(dedupeRoles(roleRepository.findAll())));
@@ -687,19 +907,70 @@ public class PublicApiController {
                 role.getPermissions().put("grant_permissions", true);
             }
         }
+        boolean isNewRole = !roleRepository.existsById(canonicalId);
         role.setId(canonicalId);
         Role saved = roleRepository.save(role);
         Map<String, Object> rolePayload = new LinkedHashMap<>();
         rolePayload.put("id", saved.getId());
         rolePayload.put("name", saved.getName() != null ? saved.getName() : saved.getId());
         realtimeNotificationService.broadcast("ROLES_UPDATED", rolePayload);
+        String roleLabel = saved.getName() != null ? saved.getName() : saved.getId();
         auditLogService.log(
-                "UPDATE_ROLE_PERMISSIONS",
+                isNewRole ? "CREATE_ROLE" : "UPDATE_ROLE_PERMISSIONS",
                 "ROLE",
                 saved.getId(),
-                "Cập nhật quyền hạn cho vai trò " + (saved.getName() != null ? saved.getName() : saved.getId())
+                (isNewRole ? "Tạo mới vai trò " : "Cập nhật quyền hạn cho vai trò ") + roleLabel
         );
-        return ResponseEntity.ok(ApiResponse.ok("Cập nhật vai trò phân quyền thành công", saved));
+        return ResponseEntity.ok(ApiResponse.ok(
+                isNewRole ? "Tạo vai trò mới thành công" : "Cập nhật vai trò phân quyền thành công",
+                saved));
+    }
+
+    @PreAuthorize("hasRole('SYSADMIN')")
+    @DeleteMapping("/roles/{id}")
+    public ResponseEntity<ApiResponse<Void>> deleteRole(@PathVariable String id) {
+        String canonicalId = normalizeRoleId(id);
+        if (canonicalId.isEmpty()) {
+            throw new IllegalArgumentException("Mã vai trò không hợp lệ.");
+        }
+        if (PROTECTED_SYSTEM_ROLES.contains(canonicalId)) {
+            throw new IllegalArgumentException("Không thể xóa vai trò hệ thống mặc định: " + canonicalId);
+        }
+
+        Role existing = roleRepository.findById(canonicalId)
+                .orElseGet(() -> !canonicalId.equals(id) ? roleRepository.findById(id).orElse(null) : null);
+        if (existing == null) {
+            return ResponseEntity.notFound().build();
+        }
+
+        long assignedCount = userRepository.findAll().stream()
+                .filter(u -> {
+                    if (u.getRoleId() != null && canonicalId.equals(normalizeRoleId(u.getRoleId()))) {
+                        return true;
+                    }
+                    return u.getRoles() != null && u.getRoles().stream()
+                            .anyMatch(r -> canonicalId.equals(normalizeRoleId(r)));
+                })
+                .count();
+        if (assignedCount > 0) {
+            throw new IllegalStateException(
+                    "Không thể xóa vai trò " + existing.getId()
+                            + " vì vẫn còn " + assignedCount + " nhân sự/tài khoản đang sử dụng.");
+        }
+
+        roleRepository.deleteById(existing.getId());
+        Map<String, Object> rolePayload = new LinkedHashMap<>();
+        rolePayload.put("id", existing.getId());
+        rolePayload.put("deleted", true);
+        realtimeNotificationService.broadcast("ROLES_UPDATED", rolePayload);
+        String roleLabel = existing.getName() != null ? existing.getName() : existing.getId();
+        auditLogService.log(
+                "DELETE_ROLE",
+                "ROLE",
+                existing.getId(),
+                "Xóa vai trò " + roleLabel + " (" + existing.getId() + ")"
+        );
+        return ResponseEntity.ok(ApiResponse.ok("Đã xóa vai trò thành công", null));
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'view_staff', 'manage_staff', 'config_permissions')")
