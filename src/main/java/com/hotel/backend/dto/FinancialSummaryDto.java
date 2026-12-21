@@ -13,7 +13,12 @@ import java.util.Map;
 @NoArgsConstructor
 @AllArgsConstructor
 public class FinancialSummaryDto {
-    private double totalCollected;
+    private double totalCollected; // Net Revenue = Gross Collected - Total Refunded
+    private double totalGrossCollected;
+    private double totalRefunded;
+    private double pendingRefundAmount;
+    private long pendingRefundCount;
+    private double totalPenaltyRevenue;
     private double totalRoomRevenue;
     private double totalServiceRevenue;
     private double totalDepositCollected;
