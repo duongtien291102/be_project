@@ -45,6 +45,7 @@ public class DataInitializer implements CommandLineRunner {
         initRoles();
         migrateLegacyRolesAndUsers();
         ensureCustomerCrmPermissions();
+        ensureRefundPermissions();
         initSysAdmin();
     }
 
@@ -71,6 +72,8 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", true,
                         "cancel_booking", true,
                         "manage_finances", true,
+                        "approve_refund", true,
+                        "process_refund", true,
                         "view_customers", true,
                         "manage_customer_notes", true,
                         "manage_customers", true,
@@ -93,6 +96,8 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", true,
                         "cancel_booking", true,
                         "manage_finances", true,
+                        "approve_refund", true,
+                        "process_refund", true,
                         "view_customers", true,
                         "manage_customer_notes", true,
                         "manage_customers", true,
@@ -115,6 +120,8 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", true,
                         "cancel_booking", true,
                         "manage_finances", true,
+                        "approve_refund", true,
+                        "process_refund", true,
                         "view_customers", true,
                         "manage_customer_notes", true,
                         "manage_customers", true,
@@ -137,6 +144,8 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", true,
                         "cancel_booking", false,
                         "manage_finances", true,
+                        "approve_refund", false,
+                        "process_refund", false,
                         "view_customers", true,
                         "manage_customer_notes", true,
                         "manage_customers", false,
@@ -159,6 +168,8 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", false,
                         "cancel_booking", false,
                         "manage_finances", true,
+                        "approve_refund", false,
+                        "process_refund", true,
                         "view_customers", true,
                         "manage_customer_notes", false,
                         "manage_customers", false,
@@ -181,6 +192,8 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", false,
                         "cancel_booking", false,
                         "manage_finances", false,
+                        "approve_refund", false,
+                        "process_refund", false,
                         "view_customers", false,
                         "manage_customer_notes", false,
                         "manage_customers", false,
@@ -352,6 +365,34 @@ public class DataInitializer implements CommandLineRunner {
                 role.setPermissions(perms);
                 roleRepository.save(role);
                 log.info("Added missing CRM permissions to role: {}", roleId);
+            }
+        }));
+    }
+
+    private void ensureRefundPermissions() {
+        Map<String, Map<String, Boolean>> defaults = Map.of(
+                "ROLE_SYSADMIN", makeMap("approve_refund", true, "process_refund", true),
+                "ROLE_ADMIN", makeMap("approve_refund", true, "process_refund", true),
+                "ROLE_MANAGER", makeMap("approve_refund", true, "process_refund", true),
+                "ROLE_CASHIER", makeMap("approve_refund", false, "process_refund", true),
+                "ROLE_RECEPTIONIST", makeMap("approve_refund", false, "process_refund", false),
+                "ROLE_HOUSEKEEPING", makeMap("approve_refund", false, "process_refund", false)
+        );
+        defaults.forEach((roleId, permDefaults) -> roleRepository.findById(roleId).ifPresent(role -> {
+            Map<String, Boolean> perms = role.getPermissions() != null
+                    ? new HashMap<>(role.getPermissions())
+                    : new HashMap<>();
+            boolean changed = false;
+            for (Map.Entry<String, Boolean> entry : permDefaults.entrySet()) {
+                if (!perms.containsKey(entry.getKey())) {
+                    perms.put(entry.getKey(), entry.getValue());
+                    changed = true;
+                }
+            }
+            if (changed) {
+                role.setPermissions(perms);
+                roleRepository.save(role);
+                log.info("Added missing refund permissions to role: {}", roleId);
             }
         }));
     }
