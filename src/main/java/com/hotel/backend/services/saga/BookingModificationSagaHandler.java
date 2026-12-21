@@ -126,7 +126,8 @@ public class BookingModificationSagaHandler {
         }
         if ("Đã hủy".equals(currentStatus)
                 || "Hết hạn giữ chỗ".equals(currentStatus)
-                || "Đã hoàn thành".equals(currentStatus)) {
+                || "Đã hoàn thành".equals(currentStatus)
+                || "Không đến".equals(currentStatus)) {
             throw new IllegalStateException(
                     "Đơn đặt phòng đang ở trạng thái kết thúc '" + currentStatus + "', không thể chuyển sang '" + status + "'.");
         }
