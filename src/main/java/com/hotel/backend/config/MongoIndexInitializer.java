@@ -1,10 +1,12 @@
 package com.hotel.backend.config;
 
 import com.hotel.backend.models.Booking;
+import com.hotel.backend.models.CustomerProfile;
 import com.hotel.backend.models.HoldAttempt;
 import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.RoomNightLockRepository;
+import com.hotel.backend.services.CustomerCrmService;
 import com.hotel.backend.services.RoomAvailabilityService;
 import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
@@ -36,12 +38,19 @@ public class MongoIndexInitializer implements CommandLineRunner {
     private final MongoTemplate mongoTemplate;
     private final RoomNightLockRepository roomNightLockRepository;
     private final RoomAvailabilityService roomAvailabilityService;
+    private final CustomerCrmService customerCrmService;
 
     @Override
     public void run(String... args) {
         ensureIndexes();
         backfillActiveBookingLocks();
         roomAvailabilityService.recomputeAllTodayRoomStatuses(false);
+        try {
+            customerCrmService.syncAllFromUsersAndBookings();
+            log.info("Synchronized customer_profiles from existing users and bookings.");
+        } catch (Exception ex) {
+            log.warn("Non-fatal error syncing customer_profiles on startup: {}", ex.getMessage());
+        }
     }
 
     private void ensureIndexes() {
@@ -99,8 +108,25 @@ public class MongoIndexInitializer implements CommandLineRunner {
                 .on("userId", Sort.Direction.ASC)
                 .on("status", Sort.Direction.ASC)
                 .named("idx_bookings_user_status"));
+        bookingIndexOps.createIndex(new Index()
+                .on("phone", Sort.Direction.ASC)
+                .named("idx_bookings_phone"));
+        bookingIndexOps.createIndex(new Index()
+                .on("cccd", Sort.Direction.ASC)
+                .named("idx_bookings_cccd"));
 
-        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts, waitlist_entries and bookings.");
+        IndexOperations customerIndexOps = mongoTemplate.indexOps(CustomerProfile.class);
+        customerIndexOps.createIndex(new Index()
+                .on("userId", Sort.Direction.ASC)
+                .named("idx_customer_profiles_user_id"));
+        customerIndexOps.createIndex(new Index()
+                .on("cccd", Sort.Direction.ASC)
+                .named("idx_customer_profiles_cccd"));
+        customerIndexOps.createIndex(new Index()
+                .on("normalizedPhone", Sort.Direction.ASC)
+                .named("idx_customer_profiles_normalized_phone"));
+
+        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts, waitlist_entries, bookings and customer_profiles.");
     }
 
     private void backfillActiveBookingLocks() {
