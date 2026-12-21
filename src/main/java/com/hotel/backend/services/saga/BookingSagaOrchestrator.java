@@ -2,6 +2,9 @@ package com.hotel.backend.services.saga;
 
 import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.BookingConflictPayload;
+import com.hotel.backend.dto.CancelBookingRequest;
+import com.hotel.backend.dto.NoShowRequest;
+import com.hotel.backend.dto.RescheduleBookingRequest;
 import com.hotel.backend.exception.BookingConflictException;
 import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.BookingSaga;
@@ -42,6 +45,9 @@ public class BookingSagaOrchestrator {
     private final SagaEventPublisher sagaEventPublisher;
     private final BookingPaymentSagaHandler bookingPaymentSagaHandler;
     private final BookingModificationSagaHandler bookingModificationSagaHandler;
+    private final BookingCancellationSagaHandler bookingCancellationSagaHandler;
+    private final BookingRescheduleSagaHandler bookingRescheduleSagaHandler;
+    private final BookingNoShowSagaHandler bookingNoShowSagaHandler;
     private final CustomerCrmService customerCrmService;
 
     public Booking createBookingWithSaga(
@@ -332,5 +338,29 @@ public class BookingSagaOrchestrator {
 
     public Booking changeBookingRoomSaga(String bookingId, String targetRoomId) {
         return bookingModificationSagaHandler.changeBookingRoomSaga(bookingId, targetRoomId);
+    }
+
+    public Booking cancelBookingWithPolicySaga(
+            String bookingId,
+            CancelBookingRequest request,
+            UserPrincipal actor,
+            boolean isStaff) {
+        return bookingCancellationSagaHandler.cancelBookingWithPolicySaga(bookingId, request, actor, isStaff);
+    }
+
+    public Booking rescheduleBookingSaga(
+            String bookingId,
+            RescheduleBookingRequest request,
+            UserPrincipal actor,
+            boolean isStaff) {
+        return bookingRescheduleSagaHandler.rescheduleBookingSaga(bookingId, request, actor, isStaff);
+    }
+
+    public Booking markNoShowSaga(String bookingId, NoShowRequest request, UserPrincipal actor) {
+        return bookingNoShowSagaHandler.markNoShowSaga(bookingId, request, actor);
+    }
+
+    public Booking reinstateNoShowSaga(String bookingId, UserPrincipal actor) {
+        return bookingNoShowSagaHandler.reinstateNoShowSaga(bookingId, actor);
     }
 }
