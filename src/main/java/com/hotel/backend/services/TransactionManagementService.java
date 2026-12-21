@@ -44,12 +44,21 @@ public class TransactionManagementService {
                 && !"Đã hủy".equals(tx.getStatus());
     }
 
+    public static boolean isOutflowTransaction(Transaction tx) {
+        if (tx == null) {
+            return false;
+        }
+        return "OUT".equalsIgnoreCase(tx.getDirection())
+                || "REFUND".equalsIgnoreCase(tx.getCategory());
+    }
+
     public double calculateConfirmedTransactionsPaid(String bookingId) {
         if (HotelDomainUtils.isBlank(bookingId)) {
             return 0.0;
         }
         return transactionRepository.findByBookingId(bookingId).stream()
                 .filter(this::isConfirmedTransaction)
+                .filter(tx -> !isOutflowTransaction(tx))
                 .filter(tx -> !FinancialSummaryService.isServiceTransaction(tx))
                 .mapToDouble(tx -> tx.getAmount() != null ? Math.max(0.0, tx.getAmount()) : 0.0)
                 .sum();
@@ -148,11 +157,13 @@ public class TransactionManagementService {
     }
 
     private void applyConfirmedTxToBooking(Transaction tx) {
-        if (HotelDomainUtils.isBlank(tx.getBookingId())) {
+        if (HotelDomainUtils.isBlank(tx.getBookingId()) || isOutflowTransaction(tx)) {
             return;
         }
         bookingRepository.findById(tx.getBookingId()).ifPresent(booking -> {
-            if (!"Đã hủy".equals(booking.getStatus()) && !"Hết hạn giữ chỗ".equals(booking.getStatus())) {
+            if (!"Đã hủy".equals(booking.getStatus())
+                    && !"Hết hạn giữ chỗ".equals(booking.getStatus())
+                    && !"Không đến".equals(booking.getStatus())) {
                 double total = booking.getTotalAmount() != null ? booking.getTotalAmount() : 0.0;
                 double currentPaid = booking.getPaidAmount() != null ? booking.getPaidAmount() : 0.0;
                 double txAmt = tx.getAmount() != null ? tx.getAmount() : 0.0;
@@ -173,13 +184,21 @@ public class TransactionManagementService {
     private void normalizeTransactionMetadata(Transaction tx) {
         if (!HotelDomainUtils.isBlank(tx.getCategory())) {
             String normalizedCat = tx.getCategory().trim().toUpperCase();
-            if ("SERVICE".equals(normalizedCat) || "ROOM".equals(normalizedCat)) {
+            if ("SERVICE".equals(normalizedCat)
+                    || "ROOM".equals(normalizedCat)
+                    || "REFUND".equals(normalizedCat)
+                    || "PENALTY".equals(normalizedCat)) {
                 tx.setCategory(normalizedCat);
             } else {
                 tx.setCategory(null);
             }
         } else {
             tx.setCategory(null);
+        }
+        if ("OUT".equalsIgnoreCase(tx.getDirection()) || "REFUND".equalsIgnoreCase(tx.getCategory())) {
+            tx.setDirection("OUT");
+        } else {
+            tx.setDirection("IN");
         }
         if (HotelDomainUtils.isBlank(tx.getId()) || transactionRepository.existsById(tx.getId())) {
             tx.setId(HotelDomainUtils.generateUniqueId("TX-", transactionRepository::existsById));
@@ -198,12 +217,15 @@ public class TransactionManagementService {
 
     private void reconcileBookingPaidAmount(Transaction saved) {
         if (!isConfirmedTransaction(saved)
+                || isOutflowTransaction(saved)
                 || FinancialSummaryService.isServiceTransaction(saved)
                 || HotelDomainUtils.isBlank(saved.getBookingId())) {
             return;
         }
         bookingRepository.findById(saved.getBookingId().trim()).ifPresent(linkedBooking -> {
-            if ("Đã hủy".equals(linkedBooking.getStatus()) || "Hết hạn giữ chỗ".equals(linkedBooking.getStatus())) {
+            if ("Đã hủy".equals(linkedBooking.getStatus())
+                    || "Hết hạn giữ chỗ".equals(linkedBooking.getStatus())
+                    || "Không đến".equals(linkedBooking.getStatus())) {
                 return;
             }
             double total = linkedBooking.getTotalAmount() != null ? Math.max(0.0, linkedBooking.getTotalAmount()) : 0.0;
