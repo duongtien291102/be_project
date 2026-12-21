@@ -4,6 +4,7 @@ import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.repositories.RoomNightLockRepository;
+import com.hotel.backend.services.CancellationPolicyService;
 import com.hotel.backend.services.RealtimeNotificationService;
 import com.hotel.backend.services.RoomAvailabilityService;
 import com.hotel.backend.services.TrustScoreService;
@@ -37,18 +38,21 @@ public class BookingHoldExpiryScheduler {
 
     private static final long PENDING_VERIFICATION_LOCK_EXTENSION_HOURS = 24L;
     private static final long VERIFICATION_REMINDER_INTERVAL_MINUTES = 30L;
+    private static final long NO_SHOW_REMINDER_INTERVAL_MINUTES = 60L;
 
     private final BookingRepository bookingRepository;
     private final RoomNightLockRepository roomNightLockRepository;
     private final RoomAvailabilityService roomAvailabilityService;
     private final BookingSagaOrchestrator bookingSagaOrchestrator;
     private final InventoryLockService inventoryLockService;
+    private final CancellationPolicyService cancellationPolicyService;
     private final RealtimeNotificationService realtimeNotificationService;
     private final TrustScoreService trustScoreService;
     private final WaitlistService waitlistService;
     private final MongoTemplate mongoTemplate;
 
     private final ConcurrentHashMap<String, Instant> verificationReminderLastSent = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Instant> noShowReminderLastSent = new ConcurrentHashMap<>();
     private volatile LocalDate lastSyncedHotelDate = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE);
 
     @Scheduled(fixedDelayString = "${app.booking.expiry-sweep-ms:10000}")
@@ -121,6 +125,8 @@ public class BookingHoldExpiryScheduler {
             log.warn("Failed to expire stale waitlist notifications: {}", ex.getMessage());
         }
 
+        sweepNoShowCandidates(now);
+
         LocalDate today = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE);
         if (!today.equals(lastSyncedHotelDate)) {
             lastSyncedHotelDate = today;
@@ -131,6 +137,52 @@ public class BookingHoldExpiryScheduler {
                 log.warn("Failed to reconcile all room statuses after date rollover to {}: {}",
                         today, ex.getMessage());
             }
+        }
+    }
+
+    private void sweepNoShowCandidates(Instant now) {
+        try {
+            LocalDate today = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE);
+            List<Booking> pendingCheckIns = bookingRepository.findByStatusAndCheckInLessThanEqual(
+                    "Chờ check-in", today.toString());
+            Set<String> activeIds = new HashSet<>();
+            Instant reminderCutoff = now.minus(NO_SHOW_REMINDER_INTERVAL_MINUTES, ChronoUnit.MINUTES);
+
+            for (Booking booking : pendingCheckIns) {
+                if (booking.getId() == null) {
+                    continue;
+                }
+                if (!cancellationPolicyService.isNoShowCandidate(booking, now)) {
+                    continue;
+                }
+                activeIds.add(booking.getId());
+                Instant lastSent = noShowReminderLastSent.get(booking.getId());
+                if (lastSent == null || lastSent.isBefore(reminderCutoff)) {
+                    noShowReminderLastSent.put(booking.getId(), now);
+                    String guarantee = "GUARANTEED".equalsIgnoreCase(booking.getGuaranteeType())
+                            ? "Có bảo đảm/đã cọc"
+                            : "Không cọc (Pay at hotel)";
+                    String message = "Đơn " + booking.getId()
+                            + " (Phòng " + booking.getRoomId()
+                            + " · " + guarantee + ") đã quá mốc nhận phòng ngày " + booking.getCheckIn()
+                            + ". Vui lòng liên hệ khách hoặc xác nhận Không đến (No-Show).";
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("id", booking.getId());
+                    payload.put("bookingId", booking.getId());
+                    payload.put("roomId", booking.getRoomId());
+                    payload.put("roomName", booking.getRoomName());
+                    payload.put("customerName", booking.getCustomerName());
+                    payload.put("phone", booking.getPhone());
+                    payload.put("checkIn", booking.getCheckIn());
+                    payload.put("guaranteeType", booking.getGuaranteeType());
+                    payload.put("paidAmount", booking.getPaidAmount());
+                    payload.put("message", message);
+                    realtimeNotificationService.broadcast("NO_SHOW_CANDIDATE_REMINDER", payload);
+                }
+            }
+            noShowReminderLastSent.keySet().removeIf(id -> !activeIds.contains(id));
+        } catch (Exception ex) {
+            log.warn("Failed to sweep no-show candidates: {}", ex.getMessage());
         }
     }
 
