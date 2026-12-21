@@ -44,6 +44,7 @@ public class DataInitializer implements CommandLineRunner {
     public void run(String... args) {
         initRoles();
         migrateLegacyRolesAndUsers();
+        ensureCustomerCrmPermissions();
         initSysAdmin();
     }
 
@@ -70,6 +71,10 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", true,
                         "cancel_booking", true,
                         "manage_finances", true,
+                        "view_customers", true,
+                        "manage_customer_notes", true,
+                        "manage_customers", true,
+                        "manage_customer_tier", true,
                         "view_staff", true,
                         "manage_staff", true,
                         "config_permissions", true,
@@ -88,6 +93,10 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", true,
                         "cancel_booking", true,
                         "manage_finances", true,
+                        "view_customers", true,
+                        "manage_customer_notes", true,
+                        "manage_customers", true,
+                        "manage_customer_tier", true,
                         "view_staff", true,
                         "manage_staff", true,
                         "config_permissions", true,
@@ -106,6 +115,10 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", true,
                         "cancel_booking", true,
                         "manage_finances", true,
+                        "view_customers", true,
+                        "manage_customer_notes", true,
+                        "manage_customers", true,
+                        "manage_customer_tier", false,
                         "view_staff", true,
                         "manage_staff", false,
                         "config_permissions", false,
@@ -124,6 +137,10 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", true,
                         "cancel_booking", false,
                         "manage_finances", true,
+                        "view_customers", true,
+                        "manage_customer_notes", true,
+                        "manage_customers", false,
+                        "manage_customer_tier", false,
                         "view_staff", false,
                         "manage_staff", false,
                         "config_permissions", false,
@@ -142,6 +159,10 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", false,
                         "cancel_booking", false,
                         "manage_finances", true,
+                        "view_customers", true,
+                        "manage_customer_notes", false,
+                        "manage_customers", false,
+                        "manage_customer_tier", false,
                         "view_staff", false,
                         "manage_staff", false,
                         "config_permissions", false,
@@ -160,6 +181,10 @@ public class DataInitializer implements CommandLineRunner {
                         "create_booking", false,
                         "cancel_booking", false,
                         "manage_finances", false,
+                        "view_customers", false,
+                        "manage_customer_notes", false,
+                        "manage_customers", false,
+                        "manage_customer_tier", false,
                         "view_staff", false,
                         "manage_staff", false,
                         "config_permissions", false,
@@ -271,6 +296,64 @@ public class DataInitializer implements CommandLineRunner {
                 log.info("Normalized legacy role fields for user: {}", user.getUsername());
             }
         }
+    }
+
+    private void ensureCustomerCrmPermissions() {
+        Map<String, Map<String, Boolean>> defaults = Map.of(
+                "ROLE_SYSADMIN", makeMap(
+                        "view_customers", true,
+                        "manage_customer_notes", true,
+                        "manage_customers", true,
+                        "manage_customer_tier", true
+                ),
+                "ROLE_ADMIN", makeMap(
+                        "view_customers", true,
+                        "manage_customer_notes", true,
+                        "manage_customers", true,
+                        "manage_customer_tier", true
+                ),
+                "ROLE_MANAGER", makeMap(
+                        "view_customers", true,
+                        "manage_customer_notes", true,
+                        "manage_customers", true,
+                        "manage_customer_tier", false
+                ),
+                "ROLE_RECEPTIONIST", makeMap(
+                        "view_customers", true,
+                        "manage_customer_notes", true,
+                        "manage_customers", false,
+                        "manage_customer_tier", false
+                ),
+                "ROLE_CASHIER", makeMap(
+                        "view_customers", true,
+                        "manage_customer_notes", false,
+                        "manage_customers", false,
+                        "manage_customer_tier", false
+                ),
+                "ROLE_HOUSEKEEPING", makeMap(
+                        "view_customers", false,
+                        "manage_customer_notes", false,
+                        "manage_customers", false,
+                        "manage_customer_tier", false
+                )
+        );
+        defaults.forEach((roleId, permDefaults) -> roleRepository.findById(roleId).ifPresent(role -> {
+            Map<String, Boolean> perms = role.getPermissions() != null
+                    ? new HashMap<>(role.getPermissions())
+                    : new HashMap<>();
+            boolean changed = false;
+            for (Map.Entry<String, Boolean> entry : permDefaults.entrySet()) {
+                if (!perms.containsKey(entry.getKey())) {
+                    perms.put(entry.getKey(), entry.getValue());
+                    changed = true;
+                }
+            }
+            if (changed) {
+                role.setPermissions(perms);
+                roleRepository.save(role);
+                log.info("Added missing CRM permissions to role: {}", roleId);
+            }
+        }));
     }
 
     private void initSysAdmin() {
