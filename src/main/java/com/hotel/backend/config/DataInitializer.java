@@ -4,6 +4,7 @@ import com.hotel.backend.models.Role;
 import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.UserRepository;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -46,13 +47,6 @@ public class DataInitializer implements CommandLineRunner {
         initSysAdmin();
     }
 
-    private static String normalizeRoleId(String rawId) {
-        if (rawId == null) return "";
-        String cleaned = rawId.trim().toUpperCase().replaceAll("[^A-Z0-9_]+", "_").replaceAll("^_+|_+$", "");
-        if (cleaned.isEmpty()) return "";
-        return cleaned.startsWith("ROLE_") ? cleaned : "ROLE_" + cleaned;
-    }
-
     private static Map<String, Boolean> makeMap(Object... entries) {
         Map<String, Boolean> map = new HashMap<>();
         for (int i = 0; i < entries.length; i += 2) {
@@ -62,7 +56,6 @@ public class DataInitializer implements CommandLineRunner {
     }
 
     private void initRoles() {
-        // 1. SYSADMIN - Toàn quyền quản trị và trao quyền cho tất cả các role khác
         createRoleIfNotFound("ROLE_SYSADMIN", "Quản Trị Viên Hệ Thống (SysAdmin)",
                 "Toàn quyền quản trị hệ thống, cấp phát quyền hạn và phân công vai trò cho mọi tài khoản",
                 "#b91c1c", makeMap(
@@ -83,7 +76,6 @@ public class DataInitializer implements CommandLineRunner {
                         "system_reset", true
                 ));
 
-        // 2. ADMIN - Giám Đốc / Tổng Quản Lý
         createRoleIfNotFound("ROLE_ADMIN", "Giám Đốc / Tổng Quản Lý",
                 "Toàn quyền điều hành hoạt động kinh doanh khách sạn",
                 "#dc2626", makeMap(
@@ -102,7 +94,6 @@ public class DataInitializer implements CommandLineRunner {
                         "system_reset", true
                 ));
 
-        // 3. MANAGER - Quản Lý Lễ Tân
         createRoleIfNotFound("ROLE_MANAGER", "Quản Lý Lễ Tân",
                 "Quản lý hoạt động sảnh, buồng phòng và nhân sự trực ban",
                 "#d97706", makeMap(
@@ -121,7 +112,6 @@ public class DataInitializer implements CommandLineRunner {
                         "system_reset", false
                 ));
 
-        // 4. RECEPTIONIST - Nhân Viên Lễ Tân
         createRoleIfNotFound("ROLE_RECEPTIONIST", "Nhân Viên Lễ Tân",
                 "Thực hiện đặt phòng, check-in, check-out và thu tiền khách lẻ",
                 "#2563eb", makeMap(
@@ -140,7 +130,6 @@ public class DataInitializer implements CommandLineRunner {
                         "system_reset", false
                 ));
 
-        // 5. CASHIER - Kế Toán / Thủ Quỹ
         createRoleIfNotFound("ROLE_CASHIER", "Kế Toán / Thủ Quỹ",
                 "Kiểm soát dòng tiền, quyết toán đơn đặt và báo cáo thu chi",
                 "#7c3aed", makeMap(
@@ -159,7 +148,6 @@ public class DataInitializer implements CommandLineRunner {
                         "system_reset", false
                 ));
 
-        // 6. HOUSEKEEPING - Buồng Phòng
         createRoleIfNotFound("ROLE_HOUSEKEEPING", "Quản Lý Buồng Phòng",
                 "Cập nhật trạng thái vệ sinh phòng sẵn sàng đón khách",
                 "#059669", makeMap(
@@ -178,7 +166,7 @@ public class DataInitializer implements CommandLineRunner {
                         "system_reset", false
                 ));
 
-        // 7. USER - Khách hàng thông thường (Role mặc định khi đăng ký tài khoản)
+        // Default role assigned on self-registration
         createRoleIfNotFound("ROLE_USER", "Khách Hàng (User)",
                 "Quyền hạn cơ bản dành cho tài khoản người dùng đăng ký thông thường",
                 "#64748b", makeMap(
@@ -205,7 +193,7 @@ public class DataInitializer implements CommandLineRunner {
     private void migrateLegacyRolesAndUsers() {
         for (Role role : roleRepository.findAll()) {
             String rawId = role.getId();
-            String canonicalId = normalizeRoleId(rawId);
+            String canonicalId = HotelDomainUtils.normalizeRoleId(rawId);
             if (!canonicalId.isEmpty() && !canonicalId.equals(rawId)) {
                 var canonicalOpt = roleRepository.findById(canonicalId);
                 if (canonicalOpt.isPresent()) {
@@ -246,7 +234,7 @@ public class DataInitializer implements CommandLineRunner {
             Set<String> normalizedRoles = new LinkedHashSet<>();
             if (user.getRoles() != null) {
                 for (String r : user.getRoles()) {
-                    String nr = normalizeRoleId(r);
+                    String nr = HotelDomainUtils.normalizeRoleId(r);
                     if (!nr.isEmpty()) {
                         normalizedRoles.add(nr);
                     }
@@ -258,7 +246,7 @@ public class DataInitializer implements CommandLineRunner {
             }
 
             String currentRoleId = user.getRoleId();
-            String normRoleId = (currentRoleId != null && !currentRoleId.isBlank()) ? normalizeRoleId(currentRoleId) : "";
+            String normRoleId = (currentRoleId != null && !currentRoleId.isBlank()) ? HotelDomainUtils.normalizeRoleId(currentRoleId) : "";
             if (normRoleId.isEmpty() && !normalizedRoles.isEmpty()) {
                 normRoleId = normalizedRoles.contains("ROLE_SYSADMIN") ? "ROLE_SYSADMIN" : normalizedRoles.iterator().next();
             }
@@ -308,15 +296,10 @@ public class DataInitializer implements CommandLineRunner {
                     .build();
 
             userRepository.save(sysadmin);
-            log.info("=================================================================");
-            log.info("TÀI KHOẢN SYSADMIN ĐÃ ĐƯỢC KHỞI TẠO TỰ ĐỘNG THÀNH CÔNG:");
-            log.info("Username: {}", sysadminUsername);
-            log.info("Roles   : ROLE_SYSADMIN, ROLE_ADMIN");
-            log.info("Quyền   : Toàn quyền cấu hình và trao quyền cho mọi role khác");
+            log.info("Initialized default SysAdmin account (username={}, roles=[ROLE_SYSADMIN, ROLE_ADMIN])", sysadminUsername);
             if (sysadminPassword == null || sysadminPassword.isBlank()) {
                 log.warn("SYSADMIN_PASSWORD chưa được cấu hình; hệ thống đã gán mật khẩu ngẫu nhiên (vui lòng đặt SYSADMIN_PASSWORD trong .env và reset mật khẩu nếu cần).");
             }
-            log.info("=================================================================");
         } else {
             boolean changed = false;
             if (sysadmin.getName() == null || sysadmin.getName().isBlank()) {

@@ -1,7 +1,9 @@
 package com.hotel.backend;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hotel.backend.config.JwtTokenProvider;
 import com.hotel.backend.config.UserPrincipal;
+import com.hotel.backend.dto.StaffRequest;
 import com.hotel.backend.models.AuditLog;
 import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.BookingSaga;
@@ -23,6 +25,7 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -72,6 +75,9 @@ class RbacSecurityMatrixTest {
 
     @Autowired
     private TrustScoreService trustScoreService;
+
+    @Autowired
+    private JwtTokenProvider jwtTokenProvider;
 
     private MockMvc mockMvc;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -124,6 +130,7 @@ class RbacSecurityMatrixTest {
 
         if (!trackedUserIds.isEmpty()) {
             mongoTemplate.remove(Query.query(Criteria.where("userId").in(trackedUserIds)), HoldAttempt.class);
+            mongoTemplate.remove(Query.query(Criteria.where("entityId").in(trackedUserIds)), AuditLog.class);
             mongoTemplate.remove(Query.query(Criteria.where("_id").in(trackedUserIds)), User.class);
             trackedUserIds.forEach(trustScoreService::invalidateCache);
         }
@@ -220,7 +227,7 @@ class RbacSecurityMatrixTest {
     void receptionLite_getMatrix_returns200OnlyForBookingsAnd403ForRestrictedAndAdminEndpoints() throws Exception {
         UserPrincipal lite = buildPrincipal(
                 "TEST-RBAC-LITE-GET",
-                "qa_p18_lite_test",
+                "test_reception_lite",
                 "ROLE_TEST_RECEPTION_LITE",
                 "view_kpi",
                 "manage_bookings"
@@ -245,7 +252,7 @@ class RbacSecurityMatrixTest {
                     .andExpect(jsonPath("$.success").value(false));
         }
 
-        // BUG-33: authenticated user without SYSADMIN/ADMIN gets 403 (NOT 401) on /api/admin/**
+        // Authenticated user without SYSADMIN/ADMIN receives 403 (not 401) on /api/admin/**
         mockMvc.perform(get("/api/admin/users").with(user(lite)))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.success").value(false));
@@ -263,14 +270,14 @@ class RbacSecurityMatrixTest {
 
         UserPrincipal liteOnly = buildPrincipal(
                 "TEST-RBAC-LITE-W1",
-                "qa_p18_lite_w1",
+                "test_reception_lite_w1",
                 "ROLE_TEST_RECEPTION_LITE",
                 "view_kpi",
                 "manage_bookings"
         );
         UserPrincipal liteWithRoleUser = buildPrincipal(
                 "TEST-RBAC-LITE-W2",
-                "qa_p18_lite_w2",
+                "test_reception_lite_w2",
                 "ROLE_TEST_RECEPTION_LITE",
                 "ROLE_USER",
                 "view_kpi",
@@ -558,6 +565,75 @@ class RbacSecurityMatrixTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true));
         mockMvc.perform(get("/api/admin/roles").with(user(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true));
+    }
+
+    @Test
+    void updateStaffRole_bumpsTokenVersionAndInvalidatesOldJwt() throws Exception {
+        Instant now = Instant.now();
+        String staffId = "TEST-RBAC-STAFF-" + UUID.randomUUID().toString().substring(0, 8);
+        String username = staffId.toLowerCase();
+        trackedUserIds.add(staffId);
+
+        User staff = User.builder()
+                .id(staffId)
+                .username(username)
+                .password("encoded")
+                .name("Test Receptionist")
+                .fullName("Test Receptionist")
+                .email(username + "@test.local")
+                .roleId("ROLE_RECEPTIONIST")
+                .roleName("Nhân Viên Lễ Tân")
+                .roles(Set.of("ROLE_RECEPTIONIST"))
+                .status("active")
+                .active(true)
+                .tokenVersion(0L)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        userRepository.save(staff);
+
+        UserPrincipal initialPrincipal = UserPrincipal.create(staff);
+        String oldJwt = jwtTokenProvider.generateToken(
+                new UsernamePasswordAuthenticationToken(initialPrincipal, null, initialPrincipal.getAuthorities()));
+
+        mockMvc.perform(get("/api/auth/me").header("Authorization", "Bearer " + oldJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true));
+
+        StaffRequest updateReq = new StaffRequest();
+        updateReq.setId(staffId);
+        updateReq.setName("Test Receptionist");
+        updateReq.setFullName("Test Receptionist");
+        updateReq.setUsername(username);
+        updateReq.setEmail(username + "@test.local");
+        updateReq.setRoleId("ROLE_MANAGER");
+        updateReq.setStatus("active");
+        updateReq.setActive(true);
+
+        UserPrincipal sysadmin = buildPrincipal("TEST-SYSADMIN-ROLE-CHG", "test_sysadmin_rc", "ROLE_SYSADMIN");
+        mockMvc.perform(post("/api/public/staff")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(updateReq))
+                        .with(user(sysadmin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.roleId").value("ROLE_MANAGER"));
+
+        User updated = userRepository.findById(staffId).orElseThrow();
+        assertThat(updated.getRoleId()).isEqualTo("ROLE_MANAGER");
+        assertThat(updated.getTokenVersion()).isEqualTo(1L);
+
+        mockMvc.perform(get("/api/auth/me").header("Authorization", "Bearer " + oldJwt))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.success").value(false));
+
+        UserPrincipal updatedPrincipal = UserPrincipal.create(updated);
+        String newJwt = jwtTokenProvider.generateToken(
+                new UsernamePasswordAuthenticationToken(updatedPrincipal, null, updatedPrincipal.getAuthorities()));
+
+        mockMvc.perform(get("/api/auth/me").header("Authorization", "Bearer " + newJwt))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true));
     }

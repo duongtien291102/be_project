@@ -1,11 +1,14 @@
 package com.hotel.backend.config;
 
+import com.hotel.backend.dto.ApiResponse;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -13,12 +16,14 @@ import java.util.Deque;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Component
+@RequiredArgsConstructor
 public class RateLimitFilter extends OncePerRequestFilter {
 
     private static final int MAX_REQUESTS_PER_WINDOW = 15;
     private static final long WINDOW_MS = 60_000L;
     private static final int MAX_TRACKED_KEYS = 10_000;
 
+    private final ObjectMapper objectMapper;
     private final ConcurrentHashMap<String, Deque<Long>> requestLogs = new ConcurrentHashMap<>();
 
     @Override
@@ -67,14 +72,26 @@ public class RateLimitFilter extends OncePerRequestFilter {
         }
 
         if (!allowed) {
+            String message = resolveRateLimitMessage(isAuthEndpoint, uri);
             response.setStatus(429);
             response.setContentType("application/json;charset=UTF-8");
-            response.getWriter().write(
-                    "{\"success\":false,\"message\":\"Quá nhiều yêu cầu đăng nhập/đăng ký từ địa chỉ này. Vui lòng thử lại sau 1 phút.\",\"data\":null}"
-            );
+            objectMapper.writeValue(response.getOutputStream(), ApiResponse.error(message));
             return;
         }
 
         filterChain.doFilter(request, response);
+    }
+
+    private String resolveRateLimitMessage(boolean isAuthEndpoint, String uri) {
+        if (isAuthEndpoint) {
+            return "Quá nhiều yêu cầu đăng nhập/đăng ký từ địa chỉ này. Vui lòng thử lại sau 1 phút.";
+        }
+        if ("/api/public/bookings".equals(uri)) {
+            return "Quá nhiều yêu cầu đặt phòng từ địa chỉ này. Vui lòng thử lại sau 1 phút.";
+        }
+        if ("/api/public/rooms/availability".equals(uri)) {
+            return "Quá nhiều yêu cầu tra cứu phòng trống từ địa chỉ này. Vui lòng thử lại sau 1 phút.";
+        }
+        return "Quá nhiều yêu cầu từ địa chỉ này. Vui lòng thử lại sau 1 phút.";
     }
 }

@@ -5,14 +5,13 @@ import com.hotel.backend.models.Role;
 import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.UserRepository;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -25,13 +24,6 @@ public class AdminService {
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
 
-    private static String normalizeRoleId(String rawId) {
-        if (rawId == null) return "";
-        String cleaned = rawId.trim().toUpperCase().replaceAll("[^A-Z0-9_]+", "_").replaceAll("^_+|_+$", "");
-        if (cleaned.isEmpty()) return "";
-        return cleaned.startsWith("ROLE_") ? cleaned : "ROLE_" + cleaned;
-    }
-
     /**
      * Trao quyền / gán roles cho một tài khoản người dùng
      * Chỉ SysAdmin có quyền thực hiện
@@ -42,7 +34,7 @@ public class AdminService {
 
         // Chuẩn hóa và kiểm tra sự tồn tại của role
         Set<String> formattedRoles = newRoles.stream()
-                .map(AdminService::normalizeRoleId)
+                .map(HotelDomainUtils::normalizeRoleId)
                 .filter(r -> !r.isEmpty())
                 .collect(Collectors.toSet());
 
@@ -64,7 +56,7 @@ public class AdminService {
      * Chỉ SysAdmin có quyền cập nhật ma trận phân quyền của các Role
      */
     public Role updateRolePermissions(String roleId, Map<String, Boolean> newPermissions) {
-        String formattedRoleId = normalizeRoleId(roleId);
+        String formattedRoleId = HotelDomainUtils.normalizeRoleId(roleId);
 
         Role role = roleRepository.findById(formattedRoleId)
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy vai trò: " + formattedRoleId));
@@ -72,10 +64,6 @@ public class AdminService {
         // Cập nhật ma trận permissions
         role.getPermissions().putAll(newPermissions);
         return roleRepository.save(role);
-    }
-
-    public List<UserSummaryDto> getAllUsers() {
-        return getAllUsers(null, null);
     }
 
     public List<UserSummaryDto> getAllUsers(Integer page, Integer size) {
@@ -94,17 +82,7 @@ public class AdminService {
     }
 
     public List<Role> getAllRoles() {
-        Map<String, Role> deduped = new LinkedHashMap<>();
-        for (Role r : roleRepository.findAll()) {
-            if (r == null || r.getId() == null) continue;
-            String canonicalId = normalizeRoleId(r.getId());
-            if (canonicalId.isEmpty()) continue;
-            Role existing = deduped.get(canonicalId);
-            if (existing == null || (!existing.getId().startsWith("ROLE_") && r.getId().startsWith("ROLE_"))) {
-                deduped.put(canonicalId, r);
-            }
-        }
-        return new ArrayList<>(deduped.values());
+        return HotelDomainUtils.dedupeRoles(roleRepository.findAll());
     }
 
     public UserSummaryDto toggleUserActive(String userId) {
@@ -112,10 +90,7 @@ public class AdminService {
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy người dùng với ID: " + userId));
 
         // Không cho phép khóa tài khoản sysadmin hoặc bất kỳ tài khoản nào có quyền ROLE_SYSADMIN
-        boolean isSysAdminAccount = "sysadmin".equalsIgnoreCase(user.getUsername())
-                || (user.getRoles() != null && user.getRoles().contains("ROLE_SYSADMIN"))
-                || "ROLE_SYSADMIN".equalsIgnoreCase(user.getRoleId());
-        if (isSysAdminAccount && user.isActive()) {
+        if (HotelDomainUtils.isSysAdminAccount(user) && user.isActive()) {
             throw new IllegalArgumentException("Không thể khóa tài khoản quản trị cấp cao SysAdmin.");
         }
 

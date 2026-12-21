@@ -18,23 +18,76 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    private static final Pattern VIETNAMESE_DIACRITIC_PATTERN = Pattern.compile(
+            "[\\p{InLatin_Extended_Additional}àáâãèéêìíòóôõùúýăđĩũơưÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝĂĐĨŨƠƯ]"
+    );
+
+    private static final Set<String> CASE_SENSITIVE_TECHNICAL_MARKERS = Set.of(
+            "Exception", "NullPointer", "Invalid ObjectId", "hexString", "Bson", "Mongo"
+    );
+
+    private static final List<String> CASE_INSENSITIVE_TECHNICAL_MARKERS = List.of(
+            "java.", "javax.", "jakarta.", "org.springframework.", "com.mongodb.", "io.jsonwebtoken.",
+            "cannot invoke", "for input string", "bad credentials", "access denied",
+            "access is denied", "failed to convert"
+    );
+
+    private static final Pattern PACKAGE_STACK_PATTERN = Pattern.compile(
+            "\\b(?:java|javax|jakarta|org|com|io)\\.[a-z0-9_]+\\.[A-Za-z0-9_$.]+"
+    );
+
+    String sanitizeMessage(String rawMessage, String defaultMessage, Exception ex) {
+        if (rawMessage == null || rawMessage.isBlank()) {
+            return defaultMessage;
+        }
+        String trimmed = rawMessage.trim();
+        if (containsTechnicalMarker(trimmed) || !VIETNAMESE_DIACRITIC_PATTERN.matcher(trimmed).find()) {
+            log.warn("Sanitized internal exception message [{}]: {}",
+                    ex != null ? ex.getClass().getSimpleName() : "unknown", trimmed);
+            return defaultMessage;
+        }
+        return trimmed;
+    }
+
+    private boolean containsTechnicalMarker(String message) {
+        for (String marker : CASE_SENSITIVE_TECHNICAL_MARKERS) {
+            if (message.contains(marker)) {
+                return true;
+            }
+        }
+        String lower = message.toLowerCase(Locale.ROOT);
+        for (String marker : CASE_INSENSITIVE_TECHNICAL_MARKERS) {
+            if (lower.contains(marker)) {
+                return true;
+            }
+        }
+        return PACKAGE_STACK_PATTERN.matcher(message).find();
+    }
+
     @ExceptionHandler(BadCredentialsException.class)
     public ResponseEntity<ApiResponse<Void>> handleBadCredentials(BadCredentialsException ex) {
+        String message = sanitizeMessage(ex.getMessage(), "Tên đăng nhập hoặc mật khẩu không chính xác.", ex);
         return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                .body(ApiResponse.error(ex.getMessage()));
+                .body(ApiResponse.error(message));
     }
 
     @ExceptionHandler(AccessDeniedException.class)
     public ResponseEntity<ApiResponse<Void>> handleAccessDenied(AccessDeniedException ex) {
-        String message = (ex.getMessage() != null && !ex.getMessage().isBlank() && !"Access Denied".equals(ex.getMessage()))
-                ? ex.getMessage()
-                : "Từ chối truy cập: Bạn không có đủ thẩm quyền (Yêu cầu quyền SysAdmin/Admin).";
+        String message = sanitizeMessage(
+                ex.getMessage(),
+                "Từ chối truy cập: Bạn không có đủ thẩm quyền (Yêu cầu quyền SysAdmin/Admin).",
+                ex
+        );
         return ResponseEntity.status(HttpStatus.FORBIDDEN)
                 .body(ApiResponse.error(message));
     }
@@ -47,14 +100,24 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<ApiResponse<Void>> handleIllegalArgument(IllegalArgumentException ex) {
+        String message = sanitizeMessage(
+                ex.getMessage(),
+                "Yêu cầu không hợp lệ. Vui lòng kiểm tra lại thông tin đã nhập.",
+                ex
+        );
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.error(ex.getMessage()));
+                .body(ApiResponse.error(message));
     }
 
     @ExceptionHandler(IllegalStateException.class)
     public ResponseEntity<ApiResponse<Void>> handleIllegalState(IllegalStateException ex) {
+        String message = sanitizeMessage(
+                ex.getMessage(),
+                "Không thể thực hiện thao tác ở trạng thái hiện tại. Vui lòng tải lại trang và thử lại.",
+                ex
+        );
         return ResponseEntity.status(HttpStatus.CONFLICT)
-                .body(ApiResponse.error(ex.getMessage()));
+                .body(ApiResponse.error(message));
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
@@ -65,14 +128,16 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(MissingServletRequestParameterException.class)
     public ResponseEntity<ApiResponse<Void>> handleMissingParam(MissingServletRequestParameterException ex) {
+        log.warn("Missing required request parameter: {}", ex.getParameterName());
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.error("Thiếu tham số bắt buộc: " + ex.getParameterName()));
+                .body(ApiResponse.error("Thiếu tham số bắt buộc trong yêu cầu. Vui lòng kiểm tra lại."));
     }
 
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
     public ResponseEntity<ApiResponse<Void>> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
+        log.warn("Invalid request parameter type for '{}'", ex.getName());
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.error("Tham số không hợp lệ: " + ex.getName()));
+                .body(ApiResponse.error("Giá trị tham số trong yêu cầu không đúng định dạng."));
     }
 
     @ExceptionHandler({NoResourceFoundException.class, NoHandlerFoundException.class})

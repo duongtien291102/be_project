@@ -1,0 +1,29 @@
+server:
+  port: 0
+
+spring:
+  application:
+    name: be_project-test
+  profiles:
+    active: test
+  mongodb:
+    uri: ${TEST_MONGODB_URI:mongodb://localhost:27017/hotel_management_test}
+  data:
+    mongodb:
+      uri: ${TEST_MONGODB_URI:mongodb://localhost:27017/hotel_management_test}
+
+app:
+  jwt:
+    secret: ${TEST_JWT_SECRET:aG90ZWwtbWFuYWdlbWVudC1sb2NhbC10ZXN0LWp3dC1zZWNyZXQta2V5LWRvLW5vdC11c2UtaW4tcHJvZC0wMA==}
+    expiration-ms: 86400000
+  sysadmin:
+    username: sysadmin
+    password: TestSysAdmin@2026!
+    email: sysadmin@grandhotel.vn
+    fullName: Test SysAdmin
+  cors:
+    allowed-origins: http://localhost:5555,http://localhost:2902
+  booking:
+    hold-ttl-seconds: 120
+    expiry-sweep-ms: 3600000
+    queue-window-ms: 1500
