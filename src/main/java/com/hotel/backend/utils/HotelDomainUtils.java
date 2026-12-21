@@ -1,13 +1,20 @@
 package com.hotel.backend.utils;
 
 import com.hotel.backend.config.UserPrincipal;
+import com.hotel.backend.models.Booking;
+import com.hotel.backend.models.Role;
+import com.hotel.backend.models.User;
 import org.springframework.security.core.GrantedAuthority;
 
 import java.security.SecureRandom;
 import java.text.NumberFormat;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -95,5 +102,97 @@ public final class HotelDomainUtils {
         NumberFormat nf = NumberFormat.getIntegerInstance(Locale.forLanguageTag("vi-VN"));
         nf.setGroupingUsed(true);
         return nf.format(rounded) + " ₫";
+    }
+
+    public static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    public static boolean hasAnyAuthority(UserPrincipal user, String... authorities) {
+        if (user == null || user.getAuthorities() == null || authorities == null || authorities.length == 0) {
+            return false;
+        }
+        Set<String> granted = user.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .collect(Collectors.toSet());
+        for (String auth : authorities) {
+            if (granted.contains(auth)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isBookingOwnedBy(Booking booking, UserPrincipal principal) {
+        if (booking == null || principal == null) {
+            return false;
+        }
+        if (principal.getId() != null && booking.getUserId() != null) {
+            return principal.getId().equals(booking.getUserId());
+        }
+        return booking.getUserId() == null
+                && principal.getUsername() != null
+                && principal.getUsername().equalsIgnoreCase(booking.getUsername());
+    }
+
+    public static boolean isSysAdminAccount(User user) {
+        if (user == null) {
+            return false;
+        }
+        return "sysadmin".equalsIgnoreCase(user.getUsername())
+                || "ROLE_SYSADMIN".equalsIgnoreCase(user.getRoleId())
+                || (user.getRoles() != null && user.getRoles().contains("ROLE_SYSADMIN"));
+    }
+
+    public static boolean isAdminOrSysAdminAccount(User user) {
+        if (user == null) {
+            return false;
+        }
+        return isSysAdminAccount(user)
+                || "ROLE_ADMIN".equalsIgnoreCase(user.getRoleId())
+                || (user.getRoles() != null && user.getRoles().contains("ROLE_ADMIN"));
+    }
+
+    public static List<Role> dedupeRoles(List<Role> roles) {
+        if (roles == null || roles.isEmpty()) {
+            return new ArrayList<>();
+        }
+        Map<String, Role> deduped = new LinkedHashMap<>();
+        for (Role r : roles) {
+            if (r == null || r.getId() == null) {
+                continue;
+            }
+            String canonicalId = normalizeRoleId(r.getId());
+            if (canonicalId.isEmpty()) {
+                continue;
+            }
+            Role existing = deduped.get(canonicalId);
+            if (existing == null || (!existing.getId().startsWith("ROLE_") && r.getId().startsWith("ROLE_"))) {
+                deduped.put(canonicalId, r);
+            }
+        }
+        return new ArrayList<>(deduped.values());
+    }
+
+    public static LocalDate parseRequiredLocalDate(String raw, String fieldName) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException("Tham số ngày " + fieldName + " không được để trống (YYYY-MM-DD).");
+        }
+        try {
+            return LocalDate.parse(raw.trim());
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException("Định dạng ngày " + fieldName + " không hợp lệ (YYYY-MM-DD).");
+        }
+    }
+
+    public static LocalDate parseOptionalLocalDate(String raw, String fieldName) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(raw.trim());
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException("Định dạng ngày " + fieldName + " không hợp lệ (YYYY-MM-DD).");
+        }
     }
 }

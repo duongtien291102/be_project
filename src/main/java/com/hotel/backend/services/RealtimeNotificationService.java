@@ -1,5 +1,7 @@
 package com.hotel.backend.services;
 
+import com.hotel.backend.models.Room;
+import com.hotel.backend.models.User;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -103,6 +105,30 @@ public class RealtimeNotificationService {
                 }
             }
         }
+    }
+
+    public void broadcastRoomUpdated(Room room) {
+        if (room == null) {
+            return;
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", room.getId());
+        payload.put("name", room.getName());
+        payload.put("status", room.getStatus());
+        payload.put("currentGuest", room.getCurrentGuest());
+        broadcast("ROOM_UPDATED", payload);
+    }
+
+    public void broadcastStaffUpdated(User user) {
+        if (user == null) {
+            return;
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", user.getId());
+        payload.put("name", user.getName() != null ? user.getName() : user.getUsername());
+        payload.put("roleId", user.getRoleId());
+        payload.put("status", user.getStatus());
+        broadcast("STAFF_UPDATED", payload);
     }
 
     private void sendHeartbeat() {

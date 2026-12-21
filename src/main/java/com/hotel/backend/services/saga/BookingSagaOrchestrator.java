@@ -729,7 +729,7 @@ public class BookingSagaOrchestrator {
                     room.setCurrentGuest(null);
                     room.setUpdatedAt(Instant.now());
                     Room savedRoom = roomRepository.save(room);
-                    broadcastRoomUpdated(savedRoom);
+                    realtimeNotificationService.broadcastRoomUpdated(savedRoom);
                 });
             }
 
@@ -898,19 +898,19 @@ public class BookingSagaOrchestrator {
                 oldRoom.setStatus("Đang dọn");
                 oldRoom.setCurrentGuest(null);
                 oldRoom.setUpdatedAt(Instant.now());
-                broadcastRoomUpdated(roomRepository.save(oldRoom));
+                realtimeNotificationService.broadcastRoomUpdated(roomRepository.save(oldRoom));
             }
             targetRoom.setStatus("Đang thuê");
             targetRoom.setCurrentGuest(saved.getCustomerName());
             targetRoom.setUpdatedAt(Instant.now());
-            broadcastRoomUpdated(roomRepository.save(targetRoom));
+            realtimeNotificationService.broadcastRoomUpdated(roomRepository.save(targetRoom));
         } else {
             if (oldRoomId != null) {
                 roomAvailabilityService.recomputeTodayRoomStatus(oldRoomId);
-                roomRepository.findById(oldRoomId).ifPresent(this::broadcastRoomUpdated);
+                roomRepository.findById(oldRoomId).ifPresent(realtimeNotificationService::broadcastRoomUpdated);
             }
             roomAvailabilityService.recomputeTodayRoomStatus(trimmedTargetId);
-            roomRepository.findById(trimmedTargetId).ifPresent(this::broadcastRoomUpdated);
+            roomRepository.findById(trimmedTargetId).ifPresent(realtimeNotificationService::broadcastRoomUpdated);
         }
 
         recordStep(saga, "SYNC_ROOM_STATUS", "FORWARD", "SUCCESS",
@@ -1043,15 +1043,6 @@ public class BookingSagaOrchestrator {
         payload.put("type", tx.getType());
         payload.put("date", tx.getDate());
         realtimeNotificationService.broadcast("TRANSACTION_CREATED", payload);
-    }
-
-    private void broadcastRoomUpdated(Room room) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("id", room.getId());
-        payload.put("name", room.getName());
-        payload.put("status", room.getStatus());
-        payload.put("currentGuest", room.getCurrentGuest());
-        realtimeNotificationService.broadcast("ROOM_UPDATED", payload);
     }
 
     private boolean isNonGuaranteedBooking(Booking booking) {

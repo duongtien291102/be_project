@@ -12,8 +12,6 @@ import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -84,17 +82,7 @@ public class AdminService {
     }
 
     public List<Role> getAllRoles() {
-        Map<String, Role> deduped = new LinkedHashMap<>();
-        for (Role r : roleRepository.findAll()) {
-            if (r == null || r.getId() == null) continue;
-            String canonicalId = HotelDomainUtils.normalizeRoleId(r.getId());
-            if (canonicalId.isEmpty()) continue;
-            Role existing = deduped.get(canonicalId);
-            if (existing == null || (!existing.getId().startsWith("ROLE_") && r.getId().startsWith("ROLE_"))) {
-                deduped.put(canonicalId, r);
-            }
-        }
-        return new ArrayList<>(deduped.values());
+        return HotelDomainUtils.dedupeRoles(roleRepository.findAll());
     }
 
     public UserSummaryDto toggleUserActive(String userId) {
@@ -102,10 +90,7 @@ public class AdminService {
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy người dùng với ID: " + userId));
 
         // Không cho phép khóa tài khoản sysadmin hoặc bất kỳ tài khoản nào có quyền ROLE_SYSADMIN
-        boolean isSysAdminAccount = "sysadmin".equalsIgnoreCase(user.getUsername())
-                || (user.getRoles() != null && user.getRoles().contains("ROLE_SYSADMIN"))
-                || "ROLE_SYSADMIN".equalsIgnoreCase(user.getRoleId());
-        if (isSysAdminAccount && user.isActive()) {
+        if (HotelDomainUtils.isSysAdminAccount(user) && user.isActive()) {
             throw new IllegalArgumentException("Không thể khóa tài khoản quản trị cấp cao SysAdmin.");
         }
 

@@ -300,12 +300,7 @@ public class RoomAvailabilityService {
             room = roomRepository.save(room);
 
             if (broadcast) {
-                Map<String, Object> payload = new LinkedHashMap<>();
-                payload.put("id", room.getId());
-                payload.put("name", room.getName());
-                payload.put("status", room.getStatus());
-                payload.put("currentGuest", room.getCurrentGuest());
-                realtimeNotificationService.broadcast("ROOM_UPDATED", payload);
+                realtimeNotificationService.broadcastRoomUpdated(room);
             }
         }
 
