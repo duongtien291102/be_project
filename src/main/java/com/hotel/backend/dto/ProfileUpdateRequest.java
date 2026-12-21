@@ -13,10 +13,10 @@ public class ProfileUpdateRequest {
     @Size(max = 100, message = "Tên hiển thị không được vượt quá 100 ký tự")
     private String name;
 
-    @Size(max = 25, message = "Số điện thoại không được vượt quá 25 ký tự")
+    @Size(max = 30, message = "Số điện thoại không được vượt quá 30 ký tự")
     @Pattern(
-            regexp = "^\\s*(?:(0|\\+84)[0-9]{9})?\\s*$",
-            message = "Số điện thoại không hợp lệ (phải gồm 10 chữ số bắt đầu bằng 0 hoặc +84 theo sau 9 chữ số)"
+            regexp = "^\\s*(?:\\+?[\\s(]*(?:\\d[\\s\\-().]*){7,14}\\d)?\\s*$",
+            message = "Số điện thoại không hợp lệ (gồm 8–15 chữ số, hỗ trợ định dạng nội địa và quốc tế)"
     )
     private String phone;
 

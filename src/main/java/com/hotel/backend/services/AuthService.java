@@ -54,10 +54,14 @@ public class AuthService {
 
     public AuthResponse login(LoginRequest request) {
         String input = request.getUsernameOrEmail() != null ? request.getUsernameOrEmail().trim() : "";
+        String normalizedInputPhone = normalizePhone(input);
 
         // Tìm kiếm theo username, email, phone hoặc cccd (tránh lỗi 500 nếu dữ liệu cũ bị trùng phone/cccd)
         User user = userRepository.findByUsernameOrEmail(input, input)
                 .or(() -> findUniqueMatch(userRepository.findAllByPhone(input)))
+                .or(() -> (normalizedInputPhone != null && !normalizedInputPhone.isBlank() && !normalizedInputPhone.equals(input))
+                        ? findUniqueMatch(userRepository.findAllByPhone(normalizedInputPhone))
+                        : Optional.empty())
                 .or(() -> findUniqueMatch(userRepository.findAllByCccd(input)))
                 .orElseThrow(() -> new BadCredentialsException(INVALID_CREDENTIALS_MSG));
 
@@ -93,7 +97,7 @@ public class AuthService {
     public AuthResponse register(RegisterRequest request) {
         String username = request.getUsername().trim();
         String email = request.getEmail().trim();
-        String phone = request.getPhone() != null ? request.getPhone().trim() : null;
+        String phone = normalizePhone(request.getPhone());
         String cccd = request.getCccd() != null ? request.getCccd().trim() : null;
         if (userRepository.existsByUsername(username)) {
             throw new IllegalArgumentException("Tên đăng nhập đã tồn tại trong hệ thống.");
@@ -179,7 +183,7 @@ public class AuthService {
             update.set("fullName", name);
         }
         if (profileUpdate.getPhone() != null) {
-            String nextPhone = profileUpdate.getPhone().trim();
+            String nextPhone = normalizePhone(profileUpdate.getPhone());
             if (!nextPhone.isBlank() && userRepository.findAllByPhone(nextPhone).stream()
                     .anyMatch(other -> !other.getId().equals(user.getId()))) {
                 throw new IllegalArgumentException("Số điện thoại đã được sử dụng bởi tài khoản khác.");
@@ -290,6 +294,22 @@ public class AuthService {
         }
 
         return permissions;
+    }
+
+    private String normalizePhone(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        boolean hasPlus = trimmed.startsWith("+");
+        String digits = trimmed.replaceAll("\\D", "");
+        if (digits.isEmpty()) {
+            return "";
+        }
+        return hasPlus ? "+" + digits : digits;
     }
 
     private Optional<User> findUniqueMatch(List<User> matches) {
