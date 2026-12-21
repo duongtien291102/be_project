@@ -6,9 +6,11 @@ import com.hotel.backend.models.Room;
 import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.repositories.BookingSagaRepository;
 import com.hotel.backend.repositories.RoomRepository;
+import com.hotel.backend.services.CustomerCrmService;
 import com.hotel.backend.services.RoomAvailabilityService;
 import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -16,6 +18,7 @@ import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class BookingModificationSagaHandler {
@@ -28,6 +31,7 @@ public class BookingModificationSagaHandler {
     private final BookingCommandService bookingCommandService;
     private final PaymentSagaService paymentSagaService;
     private final SagaEventPublisher sagaEventPublisher;
+    private final CustomerCrmService customerCrmService;
 
     public Booking cancelBookingWithSaga(String bookingId, String reason, boolean isExpired) {
         Booking booking = bookingRepository.findById(bookingId)
@@ -84,6 +88,7 @@ public class BookingModificationSagaHandler {
 
         Booking finalBooking = cancelledBooking != null ? cancelledBooking : booking;
         sagaEventPublisher.broadcastBookingEvent(isExpired ? "BOOKING_EXPIRED" : "BOOKING_UPDATED", finalBooking);
+        syncCustomerQuietly(finalBooking);
 
         saga.setStatus("COMPENSATED");
         saga.setFailureReason(reason);
@@ -178,6 +183,7 @@ public class BookingModificationSagaHandler {
 
             sagaEventPublisher.resolveAwaitingSagasCompleted(bookingId, "Đơn đặt phòng đã hoàn thành");
             sagaEventPublisher.broadcastBookingUpdated(saved);
+            syncCustomerQuietly(saved);
             return saved;
         }
 
@@ -279,9 +285,22 @@ public class BookingModificationSagaHandler {
         double paid = booking.getPaidAmount() != null ? booking.getPaidAmount() : 0.0;
         double oldRoomPrice = oldRoom != null && oldRoom.getPrice() != null ? oldRoom.getPrice() : 0.0;
         double newRoomPrice = targetRoom.getPrice() != null ? targetRoom.getPrice() : 0.0;
-        double newTotal = oldRoom != null
-                ? Math.max(0.0, currentTotal + (newRoomPrice - oldRoomPrice) * nights)
-                : Math.max(0.0, newRoomPrice * nights);
+        int loyaltyDiscountPercent = booking.getLoyaltyDiscountPercent() != null
+                ? Math.max(0, Math.min(50, booking.getLoyaltyDiscountPercent()))
+                : 0;
+        double oldDiscountAmount = booking.getLoyaltyDiscountAmount() != null
+                ? Math.max(0.0, booking.getLoyaltyDiscountAmount())
+                : 0.0;
+        double newDiscountAmount = bookingCommandService.calculateLoyaltyDiscountAmount(
+                targetRoom, nights, loyaltyDiscountPercent);
+        double newTotal;
+        if (oldRoom != null) {
+            double oldRoomNet = Math.max(0.0, oldRoomPrice * nights - oldDiscountAmount);
+            double newRoomNet = Math.max(0.0, newRoomPrice * nights - newDiscountAmount);
+            newTotal = Math.max(0.0, currentTotal + (newRoomNet - oldRoomNet));
+        } else {
+            newTotal = Math.max(0.0, newRoomPrice * nights - newDiscountAmount);
+        }
         double newRemaining = Math.max(0.0, newTotal - paid);
 
         double newDepositAmount;
@@ -315,6 +334,7 @@ public class BookingModificationSagaHandler {
 
         booking.setRoomId(targetRoom.getId());
         booking.setRoomName(targetRoom.getName());
+        booking.setLoyaltyDiscountAmount(newDiscountAmount);
         booking.setTotalAmount(newTotal);
         booking.setDepositAmount(newDepositAmount);
         booking.setRemainingAmount(newRemaining);
@@ -350,5 +370,17 @@ public class BookingModificationSagaHandler {
 
         sagaEventPublisher.broadcastBookingUpdated(saved);
         return saved;
+    }
+
+    private void syncCustomerQuietly(Booking booking) {
+        if (booking == null) return;
+        try {
+            var cp = customerCrmService.syncFromBooking(booking);
+            if (cp != null) {
+                customerCrmService.broadcastCustomerUpdated(cp);
+            }
+        } catch (Exception ex) {
+            log.warn("Non-fatal CRM sync failure for booking {}: {}", booking.getId(), ex.getMessage());
+        }
     }
 }
