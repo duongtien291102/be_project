@@ -41,6 +41,8 @@ public class FinancialSummaryService {
 
     private record ChannelSummaryStats(
             double totalCollected,
+            double totalGrossCollected,
+            double totalRefunded,
             double totalRoomRevenue,
             double totalServiceRevenue,
             double totalDepositCollected,
@@ -61,8 +63,12 @@ public class FinancialSummaryService {
             Map<String, Document> monthlyBookingMap,
             Map<String, Document> monthlyNightsMap,
             double totalDepositHolding,
+            double totalPenaltyRevenue,
             long pendingDepositConfirmationCount
     ) {
+    }
+
+    private record PendingRefundStats(long count, double totalAmount) {
     }
 
     private record TimeSeriesSummary(
@@ -95,11 +101,17 @@ public class FinancialSummaryService {
         TreeSet<Integer> years = initYearRange();
         Map<String, Document> monthlyTxMap = aggregateMonthlyTransactions(years);
         BookingFacetStats bookingStats = aggregateBookingFacet(years);
+        PendingRefundStats pendingRefundStats = aggregatePendingRefunds();
         long pendingDepositTxCount = countActivePendingTransactions();
         TimeSeriesSummary series = buildTimeSeries(years, monthlyTxMap, bookingStats);
 
         return FinancialSummaryDto.builder()
                 .totalCollected(channelStats.totalCollected())
+                .totalGrossCollected(channelStats.totalGrossCollected())
+                .totalRefunded(channelStats.totalRefunded())
+                .pendingRefundAmount(pendingRefundStats.totalAmount())
+                .pendingRefundCount(pendingRefundStats.count())
+                .totalPenaltyRevenue(bookingStats.totalPenaltyRevenue())
                 .totalRoomRevenue(channelStats.totalRoomRevenue())
                 .totalServiceRevenue(channelStats.totalServiceRevenue())
                 .totalDepositCollected(channelStats.totalDepositCollected())
@@ -160,6 +172,8 @@ public class FinancialSummaryService {
 
     private ChannelSummaryStats aggregateChannelSummary() {
         double totalCollected = 0.0;
+        double totalGrossCollected = 0.0;
+        double totalRefunded = 0.0;
         double totalRoomRevenue = 0.0;
         double totalServiceRevenue = 0.0;
         double totalDepositCollected = 0.0;
@@ -190,6 +204,8 @@ public class FinancialSummaryService {
             if ("APPROVED".equals(statusCat)) {
                 approvedTxCount += count;
                 totalCollected += totalAmt;
+                totalGrossCollected += toDouble(doc.get("grossAmount"));
+                totalRefunded += toDouble(doc.get("refundedAmount"));
                 totalRoomRevenue += toDouble(doc.get("roomAmount"));
                 totalServiceRevenue += toDouble(doc.get("serviceAmount"));
                 totalDepositCollected += toDouble(doc.get("depositAmount"));
@@ -222,7 +238,8 @@ public class FinancialSummaryService {
                 : 0.0;
 
         return new ChannelSummaryStats(
-                totalCollected, totalRoomRevenue, totalServiceRevenue, totalDepositCollected,
+                totalCollected, totalGrossCollected, totalRefunded,
+                totalRoomRevenue, totalServiceRevenue, totalDepositCollected,
                 totalTxCount, approvedTxCount, pendingTxCount, cancelledTxCount, pendingVietQrCount,
                 channels.get(CHANNEL_VIETQR).getTotalAmount(),
                 channels.get(CHANNEL_CASH).getTotalAmount(),
@@ -255,6 +272,7 @@ public class FinancialSummaryService {
         Map<String, Document> monthlyBookingMap = new HashMap<>();
         Map<String, Document> monthlyNightsMap = new HashMap<>();
         double totalDepositHolding = 0.0;
+        double totalPenaltyRevenue = 0.0;
         long pendingDepositConfirmationCount = 0L;
 
         Document facetResult = mongoTemplate.getCollection("bookings")
@@ -269,13 +287,28 @@ public class FinancialSummaryService {
                 totalDepositHolding = toDouble(depositHoldingDocs.get(0).get("total"));
             }
 
+            List<Document> penaltyDocs = facetResult.getList("penaltyRevenue", Document.class);
+            if (penaltyDocs != null && !penaltyDocs.isEmpty()) {
+                totalPenaltyRevenue = toDouble(penaltyDocs.get(0).get("total"));
+            }
+
             List<Document> pendingBookingDocs = facetResult.getList("pendingDepositBookings", Document.class);
             if (pendingBookingDocs != null && !pendingBookingDocs.isEmpty()) {
                 pendingDepositConfirmationCount = toLong(pendingBookingDocs.get(0).get("count"));
             }
         }
         return new BookingFacetStats(
-                monthlyBookingMap, monthlyNightsMap, totalDepositHolding, pendingDepositConfirmationCount);
+                monthlyBookingMap, monthlyNightsMap, totalDepositHolding, totalPenaltyRevenue, pendingDepositConfirmationCount);
+    }
+
+    private PendingRefundStats aggregatePendingRefunds() {
+        Document doc = mongoTemplate.getCollection("refund_requests")
+                .aggregate(FinancialAggregationHelper.buildPendingRefundsPipeline())
+                .first();
+        if (doc == null) {
+            return new PendingRefundStats(0L, 0.0);
+        }
+        return new PendingRefundStats(toLong(doc.get("count")), toDouble(doc.get("totalAmount")));
     }
 
     private long countActivePendingTransactions() {
