@@ -1,0 +1,16 @@
+spring:
+  mongodb:
+    uri: ${TEST_MONGODB_URI:mongodb://localhost:27017/hotel_management_test}
+  data:
+    mongodb:
+      uri: ${TEST_MONGODB_URI:mongodb://localhost:27017/hotel_management_test}
+
+app:
+  jwt:
+    secret: ${TEST_JWT_SECRET:aG90ZWwtbWFuYWdlbWVudC1sb2NhbC10ZXN0LWp3dC1zZWNyZXQta2V5LWRvLW5vdC11c2UtaW4tcHJvZC0wMA==}
+    expiration-ms: 86400000
+  sysadmin:
+    username: sysadmin
+    password: TestSysAdmin@2026!
+    email: sysadmin@grandhotel.vn
+    fullName: Test SysAdmin

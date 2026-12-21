@@ -39,8 +39,8 @@ Hệ thống Backend API quản lý khách sạn và phân quyền bảo mật n
 
 ## 🗄️ Cấu Hình Cơ Sở Dữ Liệu (MongoDB Atlas)
 
-- **Database:** `hotel_management` trên MongoDB Atlas Cluster `project4.q50m2yq.mongodb.net`
-- **URI Kết nối:** `mongodb+srv://duongtien291102_db_user:yFuf6uohtENtSUMG@project4.q50m2yq.mongodb.net/hotel_management?retryWrites=true&w=majority`
+- **Database:** `hotel_management` trên MongoDB Atlas Cluster `<cluster>.mongodb.net`
+- **URI Kết nối:** `mongodb+srv://<username>:<password>@<cluster>.mongodb.net/hotel_management`
 
 ---
 
