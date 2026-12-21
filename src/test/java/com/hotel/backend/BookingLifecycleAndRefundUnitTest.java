@@ -1,0 +1,281 @@
+package com.hotel.backend;
+
+import com.hotel.backend.config.UserPrincipal;
+import com.hotel.backend.dto.CancelBookingRequest;
+import com.hotel.backend.dto.NoShowRequest;
+import com.hotel.backend.dto.RefundActionRequest;
+import com.hotel.backend.dto.RescheduleBookingRequest;
+import com.hotel.backend.models.Booking;
+import com.hotel.backend.models.BookingSaga;
+import com.hotel.backend.models.RefundRequest;
+import com.hotel.backend.models.Room;
+import com.hotel.backend.models.Transaction;
+import com.hotel.backend.repositories.BookingRepository;
+import com.hotel.backend.repositories.BookingSagaRepository;
+import com.hotel.backend.repositories.RefundRequestRepository;
+import com.hotel.backend.repositories.RoomRepository;
+import com.hotel.backend.repositories.TransactionRepository;
+import com.hotel.backend.repositories.UserRepository;
+import com.hotel.backend.services.AuditLogService;
+import com.hotel.backend.services.CancellationPolicyService;
+import com.hotel.backend.services.CustomerCrmService;
+import com.hotel.backend.services.RealtimeNotificationService;
+import com.hotel.backend.services.RefundManagementService;
+import com.hotel.backend.services.RoomAvailabilityService;
+import com.hotel.backend.services.TrustScoreService;
+import com.hotel.backend.services.WaitlistService;
+import com.hotel.backend.services.saga.BookingCancellationSagaHandler;
+import com.hotel.backend.services.saga.BookingCommandService;
+import com.hotel.backend.services.saga.BookingNoShowSagaHandler;
+import com.hotel.backend.services.saga.BookingRescheduleSagaHandler;
+import com.hotel.backend.services.saga.InventoryLockService;
+import com.hotel.backend.services.saga.PaymentSagaService;
+import com.hotel.backend.services.saga.SagaEventPublisher;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class BookingLifecycleAndRefundUnitTest {
+
+    @Mock private BookingRepository bookingRepository;
+    @Mock private BookingSagaRepository bookingSagaRepository;
+    @Mock private RoomRepository roomRepository;
+    @Mock private RefundRequestRepository refundRequestRepository;
+    @Mock private TransactionRepository transactionRepository;
+    @Mock private UserRepository userRepository;
+    @Mock private PaymentSagaService paymentSagaService;
+    @Mock private InventoryLockService inventoryLockService;
+    @Mock private RoomAvailabilityService roomAvailabilityService;
+    @Mock private WaitlistService waitlistService;
+    @Mock private CustomerCrmService customerCrmService;
+    @Mock private TrustScoreService trustScoreService;
+    @Mock private RealtimeNotificationService realtimeNotificationService;
+    @Mock private AuditLogService auditLogService;
+    @Mock private SagaEventPublisher sagaEventPublisher;
+
+    private CancellationPolicyService policyService;
+    private BookingCommandService commandService;
+    private RefundManagementService refundService;
+    private BookingCancellationSagaHandler cancelHandler;
+    private BookingRescheduleSagaHandler rescheduleHandler;
+    private BookingNoShowSagaHandler noShowHandler;
+
+    private UserPrincipal managerPrincipal;
+    private UserPrincipal cashierPrincipal;
+    private UserPrincipal guestPrincipal;
+    private Room deluxeRoom;
+
+    @BeforeEach
+    void setUp() {
+        policyService = new CancellationPolicyService();
+        commandService = new BookingCommandService(bookingRepository);
+        refundService = new RefundManagementService(
+                refundRequestRepository, bookingRepository, transactionRepository,
+                userRepository, realtimeNotificationService, auditLogService);
+        cancelHandler = new BookingCancellationSagaHandler(
+                bookingRepository, bookingSagaRepository, roomRepository, policyService,
+                refundService, paymentSagaService, inventoryLockService,
+                roomAvailabilityService, waitlistService, customerCrmService, sagaEventPublisher);
+        rescheduleHandler = new BookingRescheduleSagaHandler(
+                bookingRepository, bookingSagaRepository, roomRepository, policyService,
+                commandService, refundService, inventoryLockService,
+                roomAvailabilityService, waitlistService, sagaEventPublisher);
+        noShowHandler = new BookingNoShowSagaHandler(
+                bookingRepository, bookingSagaRepository, roomRepository, policyService,
+                refundService, paymentSagaService, inventoryLockService,
+                roomAvailabilityService, waitlistService, trustScoreService,
+                customerCrmService, sagaEventPublisher);
+
+        managerPrincipal = new UserPrincipal(
+                "mgr-1", "manager", "pw", "manager@hotel.vn", "Manager", true,
+                List.of(new SimpleGrantedAuthority("ROLE_MANAGER"), new SimpleGrantedAuthority("approve_refund")));
+        cashierPrincipal = new UserPrincipal(
+                "csh-1", "cashier", "pw", "cashier@hotel.vn", "Cashier", true,
+                List.of(new SimpleGrantedAuthority("ROLE_CASHIER"), new SimpleGrantedAuthority("process_refund")));
+        guestPrincipal = new UserPrincipal(
+                "usr-1", "guest", "pw", "guest@hotel.vn", "Guest", true,
+                List.of(new SimpleGrantedAuthority("ROLE_USER")));
+        deluxeRoom = Room.builder().id("R-101").name("Deluxe Ocean").price(2_000_000.0).status("Trống").maxGuests(2).build();
+
+        lenient().when(bookingRepository.save(any(Booking.class))).thenAnswer(inv -> inv.getArgument(0));
+        lenient().when(bookingSagaRepository.save(any(BookingSaga.class))).thenAnswer(inv -> inv.getArgument(0));
+        lenient().when(refundRequestRepository.save(any(RefundRequest.class))).thenAnswer(inv -> inv.getArgument(0));
+        lenient().when(transactionRepository.save(any(Transaction.class))).thenAnswer(inv -> inv.getArgument(0));
+        lenient().when(roomRepository.findById("R-101")).thenReturn(Optional.of(deluxeRoom));
+        lenient().when(userRepository.findById(any())).thenReturn(Optional.empty());
+    }
+
+    @Test
+    void paidCancellationCreatesRefundRequestAndReleasesLocks() {
+        LocalDate checkIn = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE).plusDays(5);
+        Booking booking = Booking.builder()
+                .id("BK-CXL-1").userId("usr-1").roomId("R-101").roomName("Deluxe Ocean")
+                .checkIn(checkIn.toString()).checkOut(checkIn.plusDays(2).toString()).nights(2)
+                .totalAmount(4_000_000.0).paidAmount(2_000_000.0).remainingAmount(2_000_000.0)
+                .status("Chờ check-in").cancellationPolicyCode("FLEXIBLE_72H").build();
+        when(bookingRepository.findById("BK-CXL-1")).thenReturn(Optional.of(booking));
+
+        CancelBookingRequest req = CancelBookingRequest.builder()
+                .reason("Đổi kế hoạch công tác").resolution("REFUND")
+                .bankName("MB Bank").bankAccountNo("0123456789").bankAccountName("NGUYEN VAN A").build();
+
+        Booking result = cancelHandler.cancelBookingWithPolicySaga("BK-CXL-1", req, guestPrincipal, false);
+
+        assertThat(result.getStatus()).isEqualTo("Đã hủy");
+        assertThat(result.getCancellationFee()).isEqualTo(0.0);
+        assertThat(result.getRefundAmount()).isEqualTo(2_000_000.0);
+        assertThat(result.getRefundStatus()).isEqualTo("PENDING_APPROVAL");
+        verify(inventoryLockService).releaseRoomNights("BK-CXL-1");
+
+        ArgumentCaptor<RefundRequest> rfCap = ArgumentCaptor.forClass(RefundRequest.class);
+        verify(refundRequestRepository).save(rfCap.capture());
+        assertThat(rfCap.getValue().getRefundableAmount()).isEqualTo(2_000_000.0);
+        assertThat(rfCap.getValue().getBankAccountNo()).isEqualTo("0123456789");
+    }
+
+    @Test
+    void cancellationKeepCreditStoresCreditWithoutRefundRequest() {
+        LocalDate checkIn = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE).plusDays(5);
+        Booking booking = Booking.builder()
+                .id("BK-CXL-2").userId("usr-1").roomId("R-101").roomName("Deluxe Ocean")
+                .checkIn(checkIn.toString()).checkOut(checkIn.plusDays(2).toString()).nights(2)
+                .totalAmount(4_000_000.0).paidAmount(2_000_000.0).creditBalance(0.0)
+                .status("Chờ check-in").cancellationPolicyCode("FLEXIBLE_72H").build();
+        when(bookingRepository.findById("BK-CXL-2")).thenReturn(Optional.of(booking));
+
+        CancelBookingRequest req = CancelBookingRequest.builder()
+                .reason("Muốn bảo lưu").resolution("KEEP_CREDIT").build();
+
+        Booking result = cancelHandler.cancelBookingWithPolicySaga("BK-CXL-2", req, guestPrincipal, false);
+
+        assertThat(result.getRefundStatus()).isEqualTo("CREDIT_HELD");
+        assertThat(result.getCreditBalance()).isEqualTo(2_000_000.0);
+        verify(refundRequestRepository, never()).save(any());
+    }
+
+    @Test
+    void rescheduleOverlappingSameRoomSwapsOnlyDeltaNightsAndHandlesOverpayment() {
+        LocalDate checkIn = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE).plusDays(5);
+        // Old: [D+5, D+6, D+7] (3 nights, 6M paid). New: [D+6, D+7] (2 nights, 4M total => 2M overpaid)
+        Booking booking = Booking.builder()
+                .id("BK-RS-1").userId("usr-1").roomId("R-101").roomName("Deluxe Ocean")
+                .checkIn(checkIn.toString()).checkOut(checkIn.plusDays(3).toString()).nights(3)
+                .totalAmount(6_000_000.0).paidAmount(6_000_000.0).remainingAmount(0.0)
+                .status("Chờ check-in").rescheduleCount(0).loyaltyDiscountPercent(0).build();
+        when(bookingRepository.findById("BK-RS-1")).thenReturn(Optional.of(booking));
+
+        RescheduleBookingRequest req = RescheduleBookingRequest.builder()
+                .newCheckIn(checkIn.plusDays(1).toString())
+                .newCheckOut(checkIn.plusDays(3).toString())
+                .overpaymentAction("REFUND")
+                .bankName("Vietcombank").bankAccountNo("999888").bankAccountName("TRAN B").build();
+
+        Booking result = rescheduleHandler.rescheduleBookingSaga("BK-RS-1", req, guestPrincipal, false);
+
+        assertThat(result.getNights()).isEqualTo(2);
+        assertThat(result.getTotalAmount()).isEqualTo(4_000_000.0);
+        assertThat(result.getPaidAmount()).isEqualTo(4_000_000.0);
+        assertThat(result.getRefundAmount()).isEqualTo(2_000_000.0);
+        assertThat(result.getRefundStatus()).isEqualTo("PENDING_APPROVAL");
+        assertThat(result.getRescheduleCount()).isEqualTo(1);
+
+        verify(inventoryLockService, never()).acquireSpecificRoomNights(any(), any(), any(), anyList(), any(), any());
+        verify(inventoryLockService).releaseSpecificRoomNights(eq("BK-RS-1"), eq("R-101"), eq(List.of(checkIn.toString())));
+        verify(refundRequestRepository).save(any(RefundRequest.class));
+    }
+
+    @Test
+    void noShowCreatesRefundForMultiNightPrepaidAndReinstateCancelsOpenRefunds() {
+        LocalDate checkIn = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE);
+        Booking booking = Booking.builder()
+                .id("BK-NS-1").userId("usr-1").roomId("R-101").roomName("Deluxe Ocean")
+                .checkIn(checkIn.toString()).checkOut(checkIn.plusDays(3).toString()).nights(3)
+                .totalAmount(6_000_000.0).paidAmount(6_000_000.0)
+                .status("Chờ check-in").guaranteeType("GUARANTEED").cancellationPolicyCode("FLEXIBLE_72H").build();
+        when(bookingRepository.findById("BK-NS-1")).thenReturn(Optional.of(booking));
+
+        Booking noShow = noShowHandler.markNoShowSaga("BK-NS-1", NoShowRequest.builder().note("Không nghe máy").build(), managerPrincipal);
+
+        assertThat(noShow.getStatus()).isEqualTo("Không đến");
+        assertThat(noShow.getCancellationFee()).isEqualTo(2_000_000.0);
+        assertThat(noShow.getRefundAmount()).isEqualTo(4_000_000.0);
+        assertThat(noShow.getRefundStatus()).isEqualTo("PENDING_APPROVAL");
+        verify(trustScoreService).recordNoShowPenalty("usr-1");
+        verify(customerCrmService).recordNoShowAndSync(noShow);
+
+        RefundRequest openRf = RefundRequest.builder()
+                .id("RF-1").bookingId("BK-NS-1").status("PENDING_APPROVAL").refundableAmount(4_000_000.0).build();
+        when(refundRequestRepository.findByBookingIdOrderByCreatedAtDesc("BK-NS-1")).thenReturn(List.of(openRf));
+
+        Booking reinstated = noShowHandler.reinstateNoShowSaga("BK-NS-1", managerPrincipal);
+
+        assertThat(reinstated.getStatus()).isEqualTo("Chờ check-in");
+        assertThat(reinstated.getRefundStatus()).isEqualTo("NONE");
+        assertThat(reinstated.getNoShowAt()).isNull();
+        assertThat(openRf.getStatus()).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void twoStepRefundApproveWithOverrideAndCompleteCreatesOutflowTransaction() {
+        Booking booking = Booking.builder()
+                .id("BK-RF-1").roomId("R-101").refundStatus("PENDING_APPROVAL").build();
+        RefundRequest rf = RefundRequest.builder()
+                .id("RF-100").bookingId("BK-RF-1").customerName("Nguyen A")
+                .originalPaidAmount(3_000_000.0).penaltyAmount(1_000_000.0).refundableAmount(2_000_000.0)
+                .status("PENDING_APPROVAL").refundMethod("VietQR").build();
+        when(refundRequestRepository.findById("RF-100")).thenReturn(Optional.of(rf));
+        when(bookingRepository.findById("BK-RF-1")).thenReturn(Optional.of(booking));
+
+        RefundRequest approved = refundService.approveRefund("RF-100",
+                RefundActionRequest.builder()
+                        .overrideFeeAmount(500_000.0)
+                        .overrideReason("Khách có giấy nhập viện")
+                        .build(),
+                managerPrincipal);
+
+        assertThat(approved.getStatus()).isEqualTo("APPROVED");
+        assertThat(approved.getPenaltyAmount()).isEqualTo(500_000.0);
+        assertThat(approved.getRefundableAmount()).isEqualTo(2_500_000.0);
+        assertThat(approved.isOverrideApplied()).isTrue();
+        assertThat(booking.getRefundStatus()).isEqualTo("APPROVED");
+
+        RefundRequest completed = refundService.completeRefund("RF-100",
+                RefundActionRequest.builder()
+                        .refundMethod("VietQR")
+                        .bankTransferRef("UNC-20261221-88")
+                        .build(),
+                cashierPrincipal);
+
+        assertThat(completed.getStatus()).isEqualTo("COMPLETED");
+        assertThat(completed.getBankTransferRef()).isEqualTo("UNC-20261221-88");
+        assertThat(booking.getRefundStatus()).isEqualTo("COMPLETED");
+
+        ArgumentCaptor<Transaction> txCap = ArgumentCaptor.forClass(Transaction.class);
+        verify(transactionRepository).save(txCap.capture());
+        Transaction outflow = txCap.getValue();
+        assertThat(outflow.getDirection()).isEqualTo("OUT");
+        assertThat(outflow.getCategory()).isEqualTo("REFUND");
+        assertThat(outflow.getAmount()).isEqualTo(2_500_000.0);
+        assertThat(outflow.getReferenceCode()).isEqualTo("UNC-20261221-88");
+        assertThat(outflow.getRefundRequestId()).isEqualTo("RF-100");
+    }
+}
