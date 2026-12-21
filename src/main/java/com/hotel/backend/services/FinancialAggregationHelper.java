@@ -21,11 +21,15 @@ final class FinancialAggregationHelper {
     static final List<String> UNCONFIRMED_TX_STATUSES =
             List.of("Chờ xác nhận", "Chờ thanh toán", "Đã hủy");
     static final List<String> NON_STAY_BOOKING_STATUSES =
-            List.of("Đã hủy", "Hết hạn giữ chỗ", "Đang giữ chỗ");
+            List.of("Đã hủy", "Hết hạn giữ chỗ", "Đang giữ chỗ", "Không đến");
     static final List<String> DEPOSIT_HOLDING_STATUSES =
             List.of("Chờ check-in", "Chờ xác nhận thanh toán", "Đã check-in");
     static final List<String> TERMINAL_OR_INACTIVE_BOOKING_STATUSES =
-            List.of("Đã hủy", "Hết hạn giữ chỗ", "Đã hoàn thành");
+            List.of("Đã hủy", "Hết hạn giữ chỗ", "Đã hoàn thành", "Không đến");
+    static final List<String> PENALTY_BOOKING_STATUSES =
+            List.of("Đã hủy", "Không đến");
+    static final List<String> OPEN_REFUND_STATUSES =
+            List.of("PENDING_APPROVAL", "APPROVED");
     static final List<String> CARD_METHOD_ALIASES =
             List.of("Thẻ tín dụng", "Thẻ POS", "POS");
 
@@ -63,25 +67,50 @@ final class FinancialAggregationHelper {
                 ))
                 .append("default", CHANNEL_OTHER));
 
+        Document isOutflowExpr = buildIsOutflowExpression();
+        Document signedAmountExpr = new Document("$cond", Arrays.asList(
+                "$isOutflow",
+                new Document("$multiply", Arrays.asList("$rawAmount", -1.0)),
+                "$rawAmount"));
+
         return Arrays.asList(
                 new Document("$project", new Document()
-                        .append("amount", new Document("$ifNull", Arrays.asList("$amount", 0.0)))
+                        .append("rawAmount", new Document("$ifNull", Arrays.asList("$amount", 0.0)))
+                        .append("isOutflow", isOutflowExpr)
                         .append("statusCategory", statusCategory)
                         .append("methodCategory", methodCategory)
                         .append("isService", buildIsServiceExpression())
                         .append("isDeposit", buildRegexMatch("$type", DEPOSIT_REGEX))),
+                new Document("$project", new Document()
+                        .append("rawAmount", "$rawAmount")
+                        .append("signedAmount", signedAmountExpr)
+                        .append("isOutflow", "$isOutflow")
+                        .append("statusCategory", "$statusCategory")
+                        .append("methodCategory", "$methodCategory")
+                        .append("isService", "$isService")
+                        .append("isDeposit", "$isDeposit")),
                 new Document("$group", new Document()
                         .append("_id", new Document()
                                 .append("status", "$statusCategory")
                                 .append("method", "$methodCategory"))
                         .append("count", new Document("$sum", 1L))
-                        .append("totalAmount", new Document("$sum", "$amount"))
+                        .append("totalAmount", new Document("$sum", "$signedAmount"))
+                        .append("grossAmount", new Document("$sum",
+                                new Document("$cond", Arrays.asList("$isOutflow", 0.0, "$rawAmount"))))
+                        .append("refundedAmount", new Document("$sum",
+                                new Document("$cond", Arrays.asList("$isOutflow", "$rawAmount", 0.0))))
                         .append("roomAmount", new Document("$sum",
-                                new Document("$cond", Arrays.asList("$isService", 0.0, "$amount"))))
+                                new Document("$cond", Arrays.asList(
+                                        new Document("$or", Arrays.asList("$isService", "$isOutflow")),
+                                        0.0, "$rawAmount"))))
                         .append("serviceAmount", new Document("$sum",
-                                new Document("$cond", Arrays.asList("$isService", "$amount", 0.0))))
+                                new Document("$cond", Arrays.asList(
+                                        new Document("$and", Arrays.asList("$isService", new Document("$not", "$isOutflow"))),
+                                        "$rawAmount", 0.0))))
                         .append("depositAmount", new Document("$sum",
-                                new Document("$cond", Arrays.asList("$isDeposit", "$amount", 0.0)))))
+                                new Document("$cond", Arrays.asList(
+                                        new Document("$and", Arrays.asList("$isDeposit", new Document("$not", "$isOutflow"))),
+                                        "$rawAmount", 0.0)))))
         );
     }
 
@@ -108,11 +137,17 @@ final class FinancialAggregationHelper {
                                 "$createdAtInstant",
                                 null)))),
                 new Document("$addFields", new Document()
-                        .append("amount", new Document("$ifNull", Arrays.asList("$amount", 0.0)))
+                        .append("rawAmount", new Document("$ifNull", Arrays.asList("$amount", 0.0)))
+                        .append("isOutflow", buildIsOutflowExpression())
                         .append("resolvedYear", resolvedYear)
                         .append("resolvedMonth", resolvedMonth)
                         .append("isService", buildIsServiceExpression())
                         .append("isDeposit", buildRegexMatch("$type", DEPOSIT_REGEX))),
+                new Document("$addFields", new Document("signedAmount",
+                        new Document("$cond", Arrays.asList(
+                                "$isOutflow",
+                                new Document("$multiply", Arrays.asList("$rawAmount", -1.0)),
+                                "$rawAmount")))),
                 new Document("$match", new Document()
                         .append("resolvedYear", new Document("$ne", null))
                         .append("resolvedMonth", new Document("$gte", 1).append("$lte", 12))),
@@ -120,13 +155,20 @@ final class FinancialAggregationHelper {
                         .append("_id", new Document()
                                 .append("year", "$resolvedYear")
                                 .append("month", "$resolvedMonth"))
-                        .append("total", new Document("$sum", "$amount"))
+                        .append("total", new Document("$sum", "$signedAmount"))
                         .append("roomRevenue", new Document("$sum",
-                                new Document("$cond", Arrays.asList("$isService", 0.0, "$amount"))))
+                                new Document("$cond", Arrays.asList(
+                                        "$isOutflow",
+                                        new Document("$multiply", Arrays.asList("$rawAmount", -1.0)),
+                                        new Document("$cond", Arrays.asList("$isService", 0.0, "$rawAmount"))))))
                         .append("serviceRevenue", new Document("$sum",
-                                new Document("$cond", Arrays.asList("$isService", "$amount", 0.0))))
+                                new Document("$cond", Arrays.asList(
+                                        new Document("$and", Arrays.asList("$isService", new Document("$not", "$isOutflow"))),
+                                        "$rawAmount", 0.0))))
                         .append("depositCollected", new Document("$sum",
-                                new Document("$cond", Arrays.asList("$isDeposit", "$amount", 0.0))))
+                                new Document("$cond", Arrays.asList(
+                                        new Document("$and", Arrays.asList("$isDeposit", new Document("$not", "$isOutflow"))),
+                                        "$rawAmount", 0.0))))
                         .append("txCount", new Document("$sum", 1L))),
                 new Document("$sort", new Document("_id.year", 1).append("_id.month", 1))
         );
@@ -174,6 +216,11 @@ final class FinancialAggregationHelper {
                 .append("pendingDepositBookings", Arrays.asList(
                         new Document("$match", new Document("status", "Chờ xác nhận thanh toán")),
                         new Document("$count", "count")))
+                .append("penaltyRevenue", Arrays.asList(
+                        new Document("$match", new Document("status", new Document("$in", PENALTY_BOOKING_STATUSES))),
+                        new Document("$group", new Document()
+                                .append("_id", null)
+                                .append("total", new Document("$sum", new Document("$ifNull", Arrays.asList("$cancellationFee", 0.0)))))))
         );
         return List.of(facet);
     }
@@ -191,6 +238,29 @@ final class FinancialAggregationHelper {
                         new Document("linkedBooking.0.status", new Document("$nin", TERMINAL_OR_INACTIVE_BOOKING_STATUSES))))),
                 new Document("$count", "count")
         );
+    }
+
+    static List<Document> buildPendingRefundsPipeline() {
+        return Arrays.asList(
+                new Document("$match", new Document("status", new Document("$in", OPEN_REFUND_STATUSES))),
+                new Document("$group", new Document()
+                        .append("_id", null)
+                        .append("count", new Document("$sum", 1L))
+                        .append("totalAmount", new Document("$sum", new Document("$ifNull", Arrays.asList("$refundableAmount", 0.0)))))
+        );
+    }
+
+    static Document buildIsOutflowExpression() {
+        Document normalizedDirection = new Document("$toUpper",
+                new Document("$trim", new Document("input",
+                        new Document("$ifNull", Arrays.asList("$direction", "")))));
+        Document normalizedCategory = new Document("$toUpper",
+                new Document("$trim", new Document("input",
+                        new Document("$ifNull", Arrays.asList("$category", "")))));
+        return new Document("$or", Arrays.asList(
+                new Document("$eq", Arrays.asList(normalizedDirection, "OUT")),
+                new Document("$eq", Arrays.asList(normalizedCategory, "REFUND"))
+        ));
     }
 
     static Document buildIsServiceExpression() {
