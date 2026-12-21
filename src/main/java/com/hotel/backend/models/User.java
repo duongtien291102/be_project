@@ -78,6 +78,8 @@ public class User {
 
     private String lastLogin;
 
+    private Integer loginCount;
+
     @Builder.Default
     private Set<String> roles = new HashSet<>();
 
