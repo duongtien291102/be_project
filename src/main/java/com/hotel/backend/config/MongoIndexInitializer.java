@@ -3,6 +3,7 @@ package com.hotel.backend.config;
 import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.CustomerProfile;
 import com.hotel.backend.models.HoldAttempt;
+import com.hotel.backend.models.RefundRequest;
 import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.RoomNightLockRepository;
@@ -126,7 +127,19 @@ public class MongoIndexInitializer implements CommandLineRunner {
                 .on("normalizedPhone", Sort.Direction.ASC)
                 .named("idx_customer_profiles_normalized_phone"));
 
-        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts, waitlist_entries, bookings and customer_profiles.");
+        IndexOperations refundIndexOps = mongoTemplate.indexOps(RefundRequest.class);
+        refundIndexOps.createIndex(new Index()
+                .on("bookingId", Sort.Direction.ASC)
+                .named("idx_refund_requests_booking_id"));
+        refundIndexOps.createIndex(new Index()
+                .on("status", Sort.Direction.ASC)
+                .on("createdAt", Sort.Direction.DESC)
+                .named("idx_refund_requests_status_created"));
+        refundIndexOps.createIndex(new Index()
+                .on("userId", Sort.Direction.ASC)
+                .named("idx_refund_requests_user_id"));
+
+        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts, waitlist_entries, bookings, customer_profiles and refund_requests.");
     }
 
     private void backfillActiveBookingLocks() {
