@@ -4,6 +4,7 @@ import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.Room;
 import com.hotel.backend.repositories.BookingRepository;
+import com.hotel.backend.services.CustomerCrmService;
 import com.hotel.backend.services.RoomAvailabilityService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -89,7 +90,20 @@ public class BookingCommandService {
         }
     }
 
+    public double calculateLoyaltyDiscountAmount(Room room, long nights, int loyaltyDiscountPercent) {
+        if (room == null || room.getPrice() == null || nights <= 0 || loyaltyDiscountPercent <= 0) {
+            return 0.0;
+        }
+        int clampedPct = Math.max(0, Math.min(50, loyaltyDiscountPercent));
+        double roomBase = room.getPrice() * nights;
+        return Math.round(roomBase * (clampedPct / 100.0));
+    }
+
     public double calculateServerTotalAmount(Booking request, Room room, long nights, boolean isStaff) {
+        return calculateServerTotalAmount(request, room, nights, isStaff, 0);
+    }
+
+    public double calculateServerTotalAmount(Booking request, Room room, long nights, boolean isStaff, int loyaltyDiscountPercent) {
         double addonTotal = 0.0;
         if (request.getAddons() != null) {
             for (String addon : request.getAddons()) {
@@ -101,8 +115,10 @@ public class BookingCommandService {
             }
         }
         double roomPrice = (room != null && room.getPrice() != null) ? room.getPrice() : 0.0;
+        double roomBase = roomPrice * nights;
+        double loyaltyDiscount = calculateLoyaltyDiscountAmount(room, nights, loyaltyDiscountPercent);
         double minibar = (isStaff && request.getMinibar() != null) ? Math.max(0.0, request.getMinibar()) : 0.0;
-        return (roomPrice * nights) + addonTotal + minibar;
+        return Math.max(0.0, roomBase - loyaltyDiscount) + addonTotal + minibar;
     }
 
     private String normalizeExplicitPaymentPlan(Booking request) {
@@ -206,6 +222,10 @@ public class BookingCommandService {
     }
 
     public boolean isVietQrHoldBooking(Booking request, Room room, long nights, boolean isStaff) {
+        return isVietQrHoldBooking(request, room, nights, isStaff, 0);
+    }
+
+    public boolean isVietQrHoldBooking(Booking request, Room room, long nights, boolean isStaff, int loyaltyDiscountPercent) {
         if (isStaff || request == null) {
             return false;
         }
@@ -213,7 +233,7 @@ public class BookingCommandService {
             return false;
         }
         validateOnlineDepositMethod(request);
-        double serverTotalAmount = calculateServerTotalAmount(request, room, nights, false);
+        double serverTotalAmount = calculateServerTotalAmount(request, room, nights, false, loyaltyDiscountPercent);
         double serverDeposit = calculateServerDepositAmount(request, serverTotalAmount, false);
         return serverDeposit > 0;
     }
@@ -226,12 +246,32 @@ public class BookingCommandService {
             UserPrincipal currentUser,
             boolean isStaff,
             Instant holdExpiresAt) {
+        return createBookingRecord(
+                sagaId, idempotencyKey, request, room, currentUser, isStaff, holdExpiresAt,
+                CustomerCrmService.LoyaltyPricingInfo.defaultNew());
+    }
+
+    public Booking createBookingRecord(
+            String sagaId,
+            String idempotencyKey,
+            Booking request,
+            Room room,
+            UserPrincipal currentUser,
+            boolean isStaff,
+            Instant holdExpiresAt,
+            CustomerCrmService.LoyaltyPricingInfo loyaltyInfo) {
         LocalDate[] dates = validateAndParseDates(request, isStaff);
         validateGuestCount(request, room);
 
+        CustomerCrmService.LoyaltyPricingInfo resolvedLoyalty = loyaltyInfo != null
+                ? loyaltyInfo
+                : CustomerCrmService.LoyaltyPricingInfo.defaultNew();
+        int discountPercent = Math.max(0, Math.min(50, resolvedLoyalty.discountPercent()));
+
         long nights = ChronoUnit.DAYS.between(dates[0], dates[1]);
         double minibar = (isStaff && request.getMinibar() != null) ? Math.max(0.0, request.getMinibar()) : 0.0;
-        double serverTotalAmount = calculateServerTotalAmount(request, room, nights, isStaff);
+        double loyaltyDiscountAmount = calculateLoyaltyDiscountAmount(room, nights, discountPercent);
+        double serverTotalAmount = calculateServerTotalAmount(request, room, nights, isStaff, discountPercent);
         boolean payAtHotel = isPayAtHotelBooking(request, isStaff);
         double clampedDeposit = calculateServerDepositAmount(request, serverTotalAmount, isStaff);
 
@@ -240,6 +280,9 @@ public class BookingCommandService {
         request.setRoomName(room.getName());
         request.setNights((int) nights);
         request.setMinibar(minibar);
+        request.setAppliedLoyaltyTier(resolvedLoyalty.effectiveTier());
+        request.setLoyaltyDiscountPercent(discountPercent);
+        request.setLoyaltyDiscountAmount(loyaltyDiscountAmount);
         request.setTotalAmount(serverTotalAmount);
         request.setDepositAmount(clampedDeposit);
         request.setSagaId(sagaId);
