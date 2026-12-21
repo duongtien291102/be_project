@@ -41,6 +41,7 @@ public class BookingPublicController {
     private static final String STATUS_COMPLETED = "Đã hoàn thành";
     private static final String STATUS_CANCELLED = "Đã hủy";
     private static final String STATUS_EXPIRED = "Hết hạn giữ chỗ";
+    private static final String STATUS_NO_SHOW = "Không đến";
 
     private final BookingRepository bookingRepository;
     private final BookingQueryService bookingQueryService;
@@ -211,7 +212,10 @@ public class BookingPublicController {
     }
 
     private void validateStatusTransition(String current, String target, boolean isStaff) {
-        if (STATUS_CANCELLED.equals(current) || STATUS_EXPIRED.equals(current) || STATUS_COMPLETED.equals(current)) {
+        if (STATUS_CANCELLED.equals(current)
+                || STATUS_EXPIRED.equals(current)
+                || STATUS_COMPLETED.equals(current)
+                || STATUS_NO_SHOW.equals(current)) {
             throw new IllegalStateException(
                     "Đơn đặt phòng đang ở trạng thái kết thúc '" + current + "', không thể chuyển sang '" + target + "'.");
         }
