@@ -9,6 +9,7 @@ import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.UserRepository;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -33,6 +34,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class AuthService {
@@ -51,6 +53,7 @@ public class AuthService {
     private final MongoTemplate mongoTemplate;
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenProvider tokenProvider;
+    private final CustomerCrmService customerCrmService;
 
     public AuthResponse login(LoginRequest request) {
         String input = request.getUsernameOrEmail() != null ? request.getUsernameOrEmail().trim() : "";
@@ -87,6 +90,8 @@ public class AuthService {
             throw new BadCredentialsException(INVALID_CREDENTIALS_MSG);
         }
 
+        int nextLoginCount = resolvePreviousLoginCount(user) + 1;
+        user.setLoginCount(nextLoginCount);
         user.setLastLogin(LOGIN_TIME_FMT.format(Instant.now()));
         userRepository.save(user);
 
@@ -137,6 +142,7 @@ public class AuthService {
                 .roleName("Khách Hàng (User)")
                 .status("active")
                 .lastLogin(nowStr)
+                .loginCount(1)
                 .roles(Set.of("ROLE_USER"))
                 .active(true)
                 .profileVersion(0L)
@@ -145,6 +151,11 @@ public class AuthService {
                 .build();
 
         User savedUser = userRepository.save(newUser);
+        try {
+            customerCrmService.syncFromUser(savedUser);
+        } catch (Exception ex) {
+            log.warn("Non-fatal CRM sync failure on register for user {}: {}", savedUser.getUsername(), ex.getMessage());
+        }
 
         Authentication authentication = authenticationManager.authenticate(
                 new UsernamePasswordAuthenticationToken(username, request.getPassword())
@@ -239,12 +250,30 @@ public class AuthService {
         if (saved == null) {
             throw new IllegalStateException(PROFILE_CONFLICT_MSG);
         }
+        try {
+            customerCrmService.syncFromUser(saved);
+        } catch (Exception ex) {
+            log.warn("Non-fatal CRM sync failure on profile update for user {}: {}", saved.getUsername(), ex.getMessage());
+        }
         return buildAuthResponse(saved, null);
     }
 
     private AuthResponse buildAuthResponse(User user, String token) {
         Map<String, Boolean> effectivePermissions = calculateEffectivePermissions(user);
         String displayName = user.getName() != null ? user.getName() : user.getFullName();
+        int effectiveLoginCount = user.getLoginCount() != null
+                ? user.getLoginCount()
+                : (hasRecordedLogin(user.getLastLogin()) ? 1 : 0);
+        boolean isReturningLogin = effectiveLoginCount > 1;
+
+        CustomerCrmService.LoyaltyPricingInfo loyaltyInfo = CustomerCrmService.LoyaltyPricingInfo.defaultNew();
+        if (CustomerCrmService.isCustomerAccount(user)) {
+            try {
+                loyaltyInfo = customerCrmService.resolveLoyaltyForUser(user);
+            } catch (Exception ex) {
+                log.warn("Could not resolve loyalty info for user {}: {}", user.getUsername(), ex.getMessage());
+            }
+        }
 
         return AuthResponse.builder()
                 .token(token)
@@ -269,9 +298,31 @@ public class AuthService {
                 .cccdFront(user.getCccdFront())
                 .cccdBack(user.getCccdBack())
                 .profileVersion(user.getProfileVersion() != null ? user.getProfileVersion() : 0L)
+                .customerProfileId(loyaltyInfo.customerProfileId())
+                .loyaltyTier(loyaltyInfo.effectiveTier())
+                .loyaltyDiscountPercent(loyaltyInfo.discountPercent())
+                .completedStays(loyaltyInfo.completedStays())
+                .totalSpent(loyaltyInfo.totalSpent())
+                .loginCount(effectiveLoginCount)
+                .returningLogin(isReturningLogin)
                 .roles(user.getRoles())
                 .effectivePermissions(effectivePermissions)
                 .build();
+    }
+
+    private boolean hasRecordedLogin(String lastLogin) {
+        if (lastLogin == null) {
+            return false;
+        }
+        String trimmed = lastLogin.trim();
+        return !trimmed.isEmpty() && !"Chưa đăng nhập".equalsIgnoreCase(trimmed);
+    }
+
+    private int resolvePreviousLoginCount(User user) {
+        if (user.getLoginCount() != null && user.getLoginCount() > 0) {
+            return user.getLoginCount();
+        }
+        return hasRecordedLogin(user.getLastLogin()) ? 1 : 0;
     }
 
     private Map<String, Boolean> calculateEffectivePermissions(User user) {
