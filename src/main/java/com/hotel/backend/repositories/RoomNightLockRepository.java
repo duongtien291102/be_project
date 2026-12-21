@@ -6,6 +6,7 @@ import org.springframework.data.mongodb.repository.Query;
 import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 
 @Repository
@@ -21,6 +22,8 @@ public interface RoomNightLockRepository extends MongoRepository<RoomNightLock, 
     void deleteByBookingId(String bookingId);
 
     void deleteByBookingIdAndRoomId(String bookingId, String roomId);
+
+    void deleteByBookingIdAndRoomIdAndStayDateIn(String bookingId, String roomId, Collection<String> stayDates);
 
     void deleteByBookingIdAndStayDateGreaterThanEqual(String bookingId, String fromDate);
 
