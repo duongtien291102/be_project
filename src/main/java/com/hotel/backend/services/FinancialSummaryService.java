@@ -38,8 +38,6 @@ public class FinancialSummaryService {
 
     private static final List<String> UNCONFIRMED_TX_STATUSES =
             List.of("Chờ xác nhận", "Chờ thanh toán", "Đã hủy");
-    private static final List<String> INACTIVE_BOOKING_STATUSES =
-            List.of("Đã hủy", "Hết hạn giữ chỗ");
     private static final List<String> NON_STAY_BOOKING_STATUSES =
             List.of("Đã hủy", "Hết hạn giữ chỗ", "Đang giữ chỗ");
     private static final List<String> DEPOSIT_HOLDING_STATUSES =

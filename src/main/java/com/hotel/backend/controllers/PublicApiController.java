@@ -30,6 +30,7 @@ import com.hotel.backend.services.RoomAvailabilityService;
 import com.hotel.backend.services.WaitlistService;
 import com.hotel.backend.services.saga.BookingSagaOrchestrator;
 import com.hotel.backend.services.saga.InventoryLockService;
+import com.hotel.backend.utils.HotelDomainUtils;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -45,7 +46,6 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -59,8 +59,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 @RestController
@@ -68,7 +66,6 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class PublicApiController {
 
-    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final Set<String> PROTECTED_SYSTEM_ROLES = Set.of(
             "ROLE_SYSADMIN",
             "ROLE_ADMIN",
@@ -141,22 +138,6 @@ public class PublicApiController {
         return realtimeNotificationService.subscribe();
     }
 
-    private String generateUniqueId(String prefix, Predicate<String> existsChecker) {
-        for (int attempt = 0; attempt < 10; attempt++) {
-            byte[] bytes = new byte[4];
-            SECURE_RANDOM.nextBytes(bytes);
-            StringBuilder sb = new StringBuilder(prefix);
-            for (byte b : bytes) {
-                sb.append(String.format("%02X", b));
-            }
-            String candidate = sb.toString();
-            if (!existsChecker.test(candidate)) {
-                return candidate;
-            }
-        }
-        return prefix + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-    }
-
     private boolean hasAnyAuthority(UserPrincipal user, String... authorities) {
         if (user == null || user.getAuthorities() == null) {
             return false;
@@ -170,12 +151,6 @@ public class PublicApiController {
             }
         }
         return false;
-    }
-
-    private boolean isStaffBookingHandler(UserPrincipal user) {
-        return hasAnyAuthority(user,
-                "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "ROLE_RECEPTIONIST", "ROLE_CASHIER",
-                "manage_bookings", "room_checkin_checkout", "view_revenue", "manage_finances");
     }
 
     private boolean isSysAdminAccount(User user) {
@@ -230,10 +205,6 @@ public class PublicApiController {
                 .build();
     }
 
-    private String formatVnd(Double amount) {
-        return AuditLogService.formatVnd(amount);
-    }
-
     private boolean isConfirmedTransaction(Transaction tx) {
         return tx != null
                 && !"Chờ xác nhận".equals(tx.getStatus())
@@ -263,7 +234,7 @@ public class PublicApiController {
     @GetMapping("/rooms")
     public ResponseEntity<ApiResponse<List<Room>>> getRooms(@AuthenticationPrincipal UserPrincipal currentUser) {
         List<Room> rooms = roomAvailabilityService.recomputeAllTodayRoomStatuses(false);
-        if (currentUser == null || !isStaffBookingHandler(currentUser)) {
+        if (currentUser == null || !HotelDomainUtils.isStaffBookingHandler(currentUser)) {
             rooms = rooms.stream().map(r -> Room.builder()
                     .id(r.getId())
                     .name(r.getName())
@@ -292,7 +263,7 @@ public class PublicApiController {
         LocalDate checkInDate = parseRequiredLocalDate(checkIn, "checkIn");
         LocalDate checkOutDate = parseRequiredLocalDate(checkOut, "checkOut");
         List<RoomAvailabilityDto> list = roomAvailabilityService.searchAvailability(checkInDate, checkOutDate, type, guests);
-        if (currentUser == null || !isStaffBookingHandler(currentUser)) {
+        if (currentUser == null || !HotelDomainUtils.isStaffBookingHandler(currentUser)) {
             list.forEach(dto -> dto.setCurrentGuest(null));
         }
         return ResponseEntity.ok(ApiResponse.ok(list));
@@ -556,7 +527,7 @@ public class PublicApiController {
         int safeSize = size != null ? Math.min(Math.max(1, size), 200) : 500;
         var pageable = PageRequest.of(safePage, safeSize, Sort.by(Sort.Direction.DESC, "createdAtInstant"));
 
-        if (isStaffBookingHandler(currentUser)) {
+        if (HotelDomainUtils.isStaffBookingHandler(currentUser)) {
             List<Booking> list = sortBookingsNewestFirst(
                     bookingRepository.findAllByOrderByCreatedAtInstantDesc(pageable).getContent());
             enrichBookingsWithProfileCccd(list);
@@ -577,7 +548,7 @@ public class PublicApiController {
             @RequestParam(value = "simulatePaymentFailure", defaultValue = "false") boolean simulatePaymentFailure,
             @AuthenticationPrincipal UserPrincipal currentUser,
             HttpServletRequest httpRequest) {
-        boolean isStaff = isStaffBookingHandler(currentUser);
+        boolean isStaff = HotelDomainUtils.isStaffBookingHandler(currentUser);
         if (isStaff && !hasAnyAuthority(currentUser, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "create_booking")) {
             throw new AccessDeniedException("Bạn không có quyền tạo đơn đặt phòng trực tiếp (yêu cầu quyền create_booking).");
         }
@@ -597,7 +568,7 @@ public class PublicApiController {
                             + " · Phòng " + saved.getRoomId()
                             + " (" + saved.getCheckIn() + " → " + saved.getCheckOut() + ")"
                             + " · Khách: " + saved.getCustomerName()
-                            + " · Tổng: " + formatVnd(saved.getTotalAmount())
+                            + " · Tổng: " + HotelDomainUtils.formatVnd(saved.getTotalAmount())
                             + " [" + saved.getStatus() + "]"
             );
         }
@@ -642,7 +613,7 @@ public class PublicApiController {
                 throw new IllegalArgumentException("Trạng thái đích không được để trống.");
             }
 
-            boolean isStaff = isStaffBookingHandler(currentUser);
+            boolean isStaff = HotelDomainUtils.isStaffBookingHandler(currentUser);
 
             if (!isStaff) {
                 if (!isBookingOwnedBy(booking, currentUser)) {
@@ -728,7 +699,7 @@ public class PublicApiController {
             }
 
             String minibarSuffix = (effectiveMinibar != null && effectiveMinibar > 0)
-                    ? " · Minibar: " + formatVnd(effectiveMinibar)
+                    ? " · Minibar: " + HotelDomainUtils.formatVnd(effectiveMinibar)
                     : "";
             auditLogService.log(
                     "UPDATE_BOOKING_STATUS",
@@ -889,7 +860,7 @@ public class PublicApiController {
                     savedTx.getId(),
                     "Duyệt giao dịch " + savedTx.getId()
                             + (savedTx.getBookingId() != null ? " (Đơn " + savedTx.getBookingId() + ")" : "")
-                            + " · " + formatVnd(savedTx.getAmount())
+                            + " · " + HotelDomainUtils.formatVnd(savedTx.getAmount())
             );
 
             return ResponseEntity.ok(ApiResponse.ok("Đã xác nhận nhận tiền cọc thành công", savedTx));
@@ -944,7 +915,7 @@ public class PublicApiController {
             tx.setCategory(null);
         }
         if (tx.getId() == null || tx.getId().isBlank() || transactionRepository.existsById(tx.getId())) {
-            tx.setId(generateUniqueId("TX-", transactionRepository::existsById));
+            tx.setId(HotelDomainUtils.generateUniqueId("TX-", transactionRepository::existsById));
         }
         if (tx.getCreatedAtInstant() == null) {
             tx.setCreatedAtInstant(Instant.now());
@@ -989,23 +960,16 @@ public class PublicApiController {
                 "CREATE_TRANSACTION",
                 "TRANSACTION",
                 saved.getId(),
-                "Tạo giao dịch " + saved.getType() + " · " + formatVnd(saved.getAmount()) + " (" + saved.getMethod() + ")"
+                "Tạo giao dịch " + saved.getType() + " · " + HotelDomainUtils.formatVnd(saved.getAmount()) + " (" + saved.getMethod() + ")"
         );
         return ResponseEntity.ok(ApiResponse.ok("Tạo giao dịch thu chi thành công", saved));
-    }
-
-    private String normalizeRoleId(String rawId) {
-        if (rawId == null) return "";
-        String cleaned = rawId.trim().toUpperCase().replaceAll("[^A-Z0-9_]+", "_").replaceAll("^_+|_+$", "");
-        if (cleaned.isEmpty()) return "";
-        return cleaned.startsWith("ROLE_") ? cleaned : "ROLE_" + cleaned;
     }
 
     private List<Role> dedupeRoles(List<Role> roles) {
         Map<String, Role> deduped = new LinkedHashMap<>();
         for (Role r : roles) {
             if (r == null || r.getId() == null) continue;
-            String canonicalId = normalizeRoleId(r.getId());
+            String canonicalId = HotelDomainUtils.normalizeRoleId(r.getId());
             if (canonicalId.isEmpty()) continue;
             Role existing = deduped.get(canonicalId);
             if (existing == null || (!existing.getId().startsWith("ROLE_") && r.getId().startsWith("ROLE_"))) {
@@ -1025,9 +989,8 @@ public class PublicApiController {
     @PutMapping("/roles/{id}")
     public ResponseEntity<ApiResponse<Role>> updateRole(
             @PathVariable String id,
-            @RequestBody Role role,
-            @AuthenticationPrincipal UserPrincipal currentUser) {
-        String canonicalId = normalizeRoleId(id);
+            @RequestBody Role role) {
+        String canonicalId = HotelDomainUtils.normalizeRoleId(id);
         if (canonicalId.isEmpty()) {
             throw new IllegalArgumentException("Mã vai trò không hợp lệ.");
         }
@@ -1061,7 +1024,7 @@ public class PublicApiController {
     @PreAuthorize("hasRole('SYSADMIN')")
     @DeleteMapping("/roles/{id}")
     public ResponseEntity<ApiResponse<Void>> deleteRole(@PathVariable String id) {
-        String canonicalId = normalizeRoleId(id);
+        String canonicalId = HotelDomainUtils.normalizeRoleId(id);
         if (canonicalId.isEmpty()) {
             throw new IllegalArgumentException("Mã vai trò không hợp lệ.");
         }
@@ -1077,11 +1040,11 @@ public class PublicApiController {
 
         long assignedCount = userRepository.findAll().stream()
                 .filter(u -> {
-                    if (u.getRoleId() != null && canonicalId.equals(normalizeRoleId(u.getRoleId()))) {
+                    if (u.getRoleId() != null && canonicalId.equals(HotelDomainUtils.normalizeRoleId(u.getRoleId()))) {
                         return true;
                     }
                     return u.getRoles() != null && u.getRoles().stream()
-                            .anyMatch(r -> canonicalId.equals(normalizeRoleId(r)));
+                            .anyMatch(r -> canonicalId.equals(HotelDomainUtils.normalizeRoleId(r)));
                 })
                 .count();
         if (assignedCount > 0) {
@@ -1132,7 +1095,7 @@ public class PublicApiController {
 
         boolean callerIsSysAdmin = hasAnyAuthority(currentUser, "ROLE_SYSADMIN");
         String requestedRoleId = staffReq.getRoleId().trim();
-        String mappedRole = normalizeRoleId(requestedRoleId);
+        String mappedRole = HotelDomainUtils.normalizeRoleId(requestedRoleId);
         if (mappedRole.isEmpty()) {
             throw new IllegalArgumentException("Vai trò nhân viên không hợp lệ.");
         }
@@ -1173,6 +1136,7 @@ public class PublicApiController {
                     existing.setPhone(staffReq.getPhone().trim());
                 }
 
+                String previousRoleId = HotelDomainUtils.normalizeRoleId(existing.getRoleId());
                 existing.setRoleId(mappedRole);
                 existing.setRoles(isSysAdminAccount(existing)
                         ? Set.of("ROLE_SYSADMIN", "ROLE_ADMIN")
@@ -1197,7 +1161,7 @@ public class PublicApiController {
                     existing.setStatus(staffReq.getActive() ? "active" : "locked");
                 }
 
-                boolean shouldBumpTokenVersion = !mappedRole.equals(existing.getRoleId());
+                boolean shouldBumpTokenVersion = !mappedRole.equals(previousRoleId);
                 if (staffReq.getPassword() != null && !staffReq.getPassword().isBlank()) {
                     existing.setPassword(passwordEncoder.encode(staffReq.getPassword()));
                     shouldBumpTokenVersion = true;
@@ -1224,7 +1188,7 @@ public class PublicApiController {
 
         String staffId = (staffReq.getId() != null && !staffReq.getId().isBlank() && !userRepository.existsById(staffReq.getId()))
                 ? staffReq.getId().trim()
-                : generateUniqueId("NV-", userRepository::existsById);
+                : HotelDomainUtils.generateUniqueId("NV-", userRepository::existsById);
 
         String username = (staffReq.getUsername() != null && !staffReq.getUsername().isBlank())
                 ? staffReq.getUsername().trim()

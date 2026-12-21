@@ -16,8 +16,6 @@ public interface RoomNightLockRepository extends MongoRepository<RoomNightLock, 
     @Query("{ 'roomId': ?0, 'stayDate': { '$gte': ?1, '$lt': ?2 } }")
     List<RoomNightLock> findByRoomIdAndStayDateGreaterThanEqualAndStayDateLessThan(String roomId, String from, String to);
 
-    List<RoomNightLock> findByRoomIdAndStayDateGreaterThanEqualOrderByStayDateAsc(String roomId, String fromDate);
-
     List<RoomNightLock> findByBookingId(String bookingId);
 
     void deleteByBookingId(String bookingId);

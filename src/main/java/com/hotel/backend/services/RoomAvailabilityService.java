@@ -10,6 +10,7 @@ import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.repositories.RoomNightLockRepository;
 import com.hotel.backend.repositories.RoomRepository;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -17,7 +18,6 @@ import org.springframework.stereotype.Service;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
-import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -67,25 +67,7 @@ public class RoomAvailabilityService {
     }
 
     public LocalDate parseLocalDate(String raw) {
-        if (raw == null) {
-            return null;
-        }
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty()) {
-            return null;
-        }
-        try {
-            return LocalDate.parse(trimmed);
-        } catch (DateTimeParseException ex) {
-            if (trimmed.length() > 10 && (trimmed.charAt(10) == 'T' || trimmed.charAt(10) == ' ')) {
-                try {
-                    return LocalDate.parse(trimmed.substring(0, 10));
-                } catch (DateTimeParseException ignored) {
-                    return null;
-                }
-            }
-            return null;
-        }
+        return HotelDomainUtils.parseLocalDate(raw);
     }
 
     public List<RoomAvailabilityDto> searchAvailability(

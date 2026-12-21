@@ -4,6 +4,7 @@ import com.hotel.backend.models.Role;
 import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.UserRepository;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -44,13 +45,6 @@ public class DataInitializer implements CommandLineRunner {
         initRoles();
         migrateLegacyRolesAndUsers();
         initSysAdmin();
-    }
-
-    private static String normalizeRoleId(String rawId) {
-        if (rawId == null) return "";
-        String cleaned = rawId.trim().toUpperCase().replaceAll("[^A-Z0-9_]+", "_").replaceAll("^_+|_+$", "");
-        if (cleaned.isEmpty()) return "";
-        return cleaned.startsWith("ROLE_") ? cleaned : "ROLE_" + cleaned;
     }
 
     private static Map<String, Boolean> makeMap(Object... entries) {
@@ -199,7 +193,7 @@ public class DataInitializer implements CommandLineRunner {
     private void migrateLegacyRolesAndUsers() {
         for (Role role : roleRepository.findAll()) {
             String rawId = role.getId();
-            String canonicalId = normalizeRoleId(rawId);
+            String canonicalId = HotelDomainUtils.normalizeRoleId(rawId);
             if (!canonicalId.isEmpty() && !canonicalId.equals(rawId)) {
                 var canonicalOpt = roleRepository.findById(canonicalId);
                 if (canonicalOpt.isPresent()) {
@@ -240,7 +234,7 @@ public class DataInitializer implements CommandLineRunner {
             Set<String> normalizedRoles = new LinkedHashSet<>();
             if (user.getRoles() != null) {
                 for (String r : user.getRoles()) {
-                    String nr = normalizeRoleId(r);
+                    String nr = HotelDomainUtils.normalizeRoleId(r);
                     if (!nr.isEmpty()) {
                         normalizedRoles.add(nr);
                     }
@@ -252,7 +246,7 @@ public class DataInitializer implements CommandLineRunner {
             }
 
             String currentRoleId = user.getRoleId();
-            String normRoleId = (currentRoleId != null && !currentRoleId.isBlank()) ? normalizeRoleId(currentRoleId) : "";
+            String normRoleId = (currentRoleId != null && !currentRoleId.isBlank()) ? HotelDomainUtils.normalizeRoleId(currentRoleId) : "";
             if (normRoleId.isEmpty() && !normalizedRoles.isEmpty()) {
                 normRoleId = normalizedRoles.contains("ROLE_SYSADMIN") ? "ROLE_SYSADMIN" : normalizedRoles.iterator().next();
             }

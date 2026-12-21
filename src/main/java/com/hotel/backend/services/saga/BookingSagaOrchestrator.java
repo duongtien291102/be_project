@@ -21,14 +21,13 @@ import com.hotel.backend.services.RoomAvailabilityService;
 import com.hotel.backend.services.TrustScoreService;
 import com.hotel.backend.services.TurnstileVerificationService;
 import com.hotel.backend.services.WaitlistService;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.access.AccessDeniedException;
-import org.springframework.security.core.GrantedAuthority;
 import org.springframework.stereotype.Service;
 
-import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
@@ -38,17 +37,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
-import java.util.function.Predicate;
-import java.util.stream.Collectors;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class BookingSagaOrchestrator {
 
-    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final int MAX_CONCURRENT_HELD_NIGHTS_PER_IP = 10;
     private static final int MAX_HOURLY_ATTEMPTS_PER_IP = 20;
     private static final int MAX_ACTIVE_NON_GUARANTEED_BOOKINGS_PER_USER = 2;
@@ -140,9 +135,9 @@ public class BookingSagaOrchestrator {
         }
 
         long nights = ChronoUnit.DAYS.between(checkInDate, checkOutDate);
-        String sagaId = generateUniqueId("SAGA-", bookingSagaRepository::existsById);
+        String sagaId = HotelDomainUtils.generateUniqueId("SAGA-", bookingSagaRepository::existsById);
         String bookingId = (request.getId() == null || request.getId().isBlank() || bookingRepository.existsById(request.getId()))
-                ? generateUniqueId("BK-", bookingRepository::existsById)
+                ? HotelDomainUtils.generateUniqueId("BK-", bookingRepository::existsById)
                 : request.getId().trim();
         request.setId(bookingId);
 
@@ -354,6 +349,8 @@ public class BookingSagaOrchestrator {
                                     + " (hạn đến " + formatHotelDateTime(holdExpiresAt) + ")"
                             : "Hoàn tất khởi tạo thanh toán");
         } catch (Exception ex) {
+            log.warn("Saga compensation triggered for booking {} (sagaId={}, failingStep={}): {}",
+                    bookingId, sagaId, failingStep, ex.getMessage());
             recordStep(saga, failingStep, "FORWARD", "FAILED", ex.getMessage());
             saga.setStatus("COMPENSATING");
             saga.setFailureReason(ex.getMessage());
@@ -366,7 +363,10 @@ public class BookingSagaOrchestrator {
                     "Đã hủy " + cancelledTxs + " giao dịch chờ xử lý");
 
             if (savedBooking != null) {
-                bookingCommandService.compensateCancelBooking(bookingId, "Đã hủy", "Saga Compensation: " + ex.getMessage());
+                String guestCancelReason = "INITIALIZE_PAYMENT".equals(failingStep)
+                        ? "Đơn đặt phòng đã được tự động hủy do không thể hoàn tất khởi tạo thanh toán."
+                        : "Đơn đặt phòng đã được tự động hủy do phát sinh sự cố trong quá trình xử lý đặt phòng.";
+                bookingCommandService.compensateCancelBooking(bookingId, "Đã hủy", guestCancelReason);
                 recordStep(saga, "CREATE_BOOKING", "COMPENSATE", "COMPENSATED",
                         "Đã hủy đơn đặt phòng " + bookingId);
             }
@@ -427,7 +427,7 @@ public class BookingSagaOrchestrator {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy đơn đặt phòng với mã: " + bookingId));
 
-        boolean isStaff = isStaffBookingHandler(currentUser);
+        boolean isStaff = HotelDomainUtils.isStaffBookingHandler(currentUser);
         if (!isStaff) {
             boolean isOwner = currentUser != null && ((currentUser.getId() != null && booking.getUserId() != null
                     && currentUser.getId().equals(booking.getUserId()))
@@ -460,7 +460,7 @@ public class BookingSagaOrchestrator {
                     "Đã hết thời gian giữ chỗ VietQR. Đơn đặt phòng đã bị hủy tự động, vui lòng đặt lại.");
         }
 
-        String sagaId = generateUniqueId("SAGA-", bookingSagaRepository::existsById);
+        String sagaId = HotelDomainUtils.generateUniqueId("SAGA-", bookingSagaRepository::existsById);
         Instant now = Instant.now();
         BookingSaga saga = BookingSaga.builder()
                 .id(sagaId)
@@ -596,7 +596,7 @@ public class BookingSagaOrchestrator {
             return booking;
         }
 
-        String sagaId = generateUniqueId("SAGA-", bookingSagaRepository::existsById);
+        String sagaId = HotelDomainUtils.generateUniqueId("SAGA-", bookingSagaRepository::existsById);
         Instant now = Instant.now();
         BookingSaga saga = BookingSaga.builder()
                 .id(sagaId)
@@ -805,7 +805,7 @@ public class BookingSagaOrchestrator {
                 ? booking.getNights()
                 : (int) Math.max(1, java.time.temporal.ChronoUnit.DAYS.between(checkIn, checkOut));
 
-        String sagaId = generateUniqueId("SAGA-", bookingSagaRepository::existsById);
+        String sagaId = HotelDomainUtils.generateUniqueId("SAGA-", bookingSagaRepository::existsById);
         Instant now = Instant.now();
         BookingSaga saga = BookingSaga.builder()
                 .id(sagaId)
@@ -1052,53 +1052,6 @@ public class BookingSagaOrchestrator {
         payload.put("status", room.getStatus());
         payload.put("currentGuest", room.getCurrentGuest());
         realtimeNotificationService.broadcast("ROOM_UPDATED", payload);
-    }
-
-    private boolean isStaffBookingHandler(UserPrincipal user) {
-        if (user == null || user.getAuthorities() == null) {
-            return false;
-        }
-        Set<String> granted = user.getAuthorities().stream()
-                .map(GrantedAuthority::getAuthority)
-                .collect(Collectors.toSet());
-        for (String auth : new String[]{
-                "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "ROLE_RECEPTIONIST", "ROLE_CASHIER",
-                "manage_bookings", "room_checkin_checkout", "view_revenue", "manage_finances"
-        }) {
-            if (granted.contains(auth)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean isBookingOwnedBy(Booking booking, UserPrincipal principal, String userCccd) {
-        if (booking == null || principal == null) {
-            return false;
-        }
-        if (principal.getId() != null && principal.getId().equals(booking.getUserId())) {
-            return true;
-        }
-        if (principal.getUsername() != null && principal.getUsername().equalsIgnoreCase(booking.getUsername())) {
-            return true;
-        }
-        return userCccd != null && !userCccd.isBlank() && userCccd.equals(booking.getCccd());
-    }
-
-    private String generateUniqueId(String prefix, Predicate<String> existsChecker) {
-        for (int attempt = 0; attempt < 10; attempt++) {
-            byte[] bytes = new byte[4];
-            SECURE_RANDOM.nextBytes(bytes);
-            StringBuilder sb = new StringBuilder(prefix);
-            for (byte b : bytes) {
-                sb.append(String.format("%02X", b));
-            }
-            String candidate = sb.toString();
-            if (!existsChecker.test(candidate)) {
-                return candidate;
-            }
-        }
-        return prefix + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
     }
 
     private boolean isNonGuaranteedBooking(Booking booking) {

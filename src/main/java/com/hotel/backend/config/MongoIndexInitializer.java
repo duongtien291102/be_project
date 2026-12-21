@@ -6,6 +6,7 @@ import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.RoomNightLockRepository;
 import com.hotel.backend.services.RoomAvailabilityService;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.CommandLineRunner;
@@ -21,7 +22,6 @@ import org.springframework.stereotype.Component;
 
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 
@@ -119,8 +119,8 @@ public class MongoIndexInitializer implements CommandLineRunner {
                 continue;
             }
 
-            LocalDate checkIn = parseLocalDate(booking.getCheckIn());
-            LocalDate checkOut = parseLocalDate(booking.getCheckOut());
+            LocalDate checkIn = HotelDomainUtils.parseLocalDate(booking.getCheckIn());
+            LocalDate checkOut = HotelDomainUtils.parseLocalDate(booking.getCheckOut());
             if (checkIn == null || checkOut == null || checkOut.isBefore(checkIn)) {
                 log.warn("Skipping backfill for booking {} due to invalid dates: checkIn='{}', checkOut='{}'",
                         booking.getId(), booking.getCheckIn(), booking.getCheckOut());
@@ -165,27 +165,5 @@ public class MongoIndexInitializer implements CommandLineRunner {
 
         log.info("Backfill completed for active bookings: scanned={}, backfilledBookings={}, insertedLocks={}",
                 activeBookings.size(), backfilledBookings, insertedLocks);
-    }
-
-    private LocalDate parseLocalDate(String raw) {
-        if (raw == null) {
-            return null;
-        }
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty()) {
-            return null;
-        }
-        try {
-            return LocalDate.parse(trimmed);
-        } catch (DateTimeParseException ex) {
-            if (trimmed.length() > 10 && (trimmed.charAt(10) == 'T' || trimmed.charAt(10) == ' ')) {
-                try {
-                    return LocalDate.parse(trimmed.substring(0, 10));
-                } catch (DateTimeParseException ignored) {
-                    return null;
-                }
-            }
-            return null;
-        }
     }
 }
