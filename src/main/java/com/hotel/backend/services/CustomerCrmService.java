@@ -62,6 +62,7 @@ public class CustomerCrmService {
     public static final String STATUS_COMPLETED = "Đã hoàn thành";
     public static final String STATUS_CANCELLED = "Đã hủy";
     public static final String STATUS_EXPIRED = "Hết hạn giữ chỗ";
+    public static final String STATUS_NO_SHOW = "Không đến";
     private static final Set<String> ACTIVE_BOOKING_STATUSES = Set.of(
             "Đang giữ chỗ",
             "Chờ xác nhận thanh toán",
@@ -102,6 +103,7 @@ public class CustomerCrmService {
             int activeBookings,
             int cancelledCount,
             int expiredHoldCount,
+            int noShowCount,
             int totalNights,
             double totalSpent,
             double averageSpend,
@@ -1002,6 +1004,7 @@ public class CustomerCrmService {
                 .activeBookings(stats.activeBookings())
                 .cancelledCount(stats.cancelledCount())
                 .expiredHoldCount(stats.expiredHoldCount())
+                .noShowCount(stats.noShowCount())
                 .totalNights(stats.totalNights())
                 .totalSpent(stats.totalSpent())
                 .averageSpend(stats.averageSpend())
@@ -1029,6 +1032,7 @@ public class CustomerCrmService {
         int activeBookings = 0;
         int cancelledCount = 0;
         int expiredHoldCount = 0;
+        int noShowCount = 0;
         int totalNights = 0;
         double totalSpent = 0.0;
         String lastStayDate = null;
@@ -1064,9 +1068,11 @@ public class CustomerCrmService {
                 cancelledCount++;
             } else if (STATUS_EXPIRED.equals(status)) {
                 expiredHoldCount++;
+            } else if (STATUS_NO_SHOW.equals(status)) {
+                noShowCount++;
             }
 
-            if (!STATUS_CANCELLED.equals(status) && !STATUS_EXPIRED.equals(status)) {
+            if (!STATUS_CANCELLED.equals(status) && !STATUS_EXPIRED.equals(status) && !STATUS_NO_SHOW.equals(status)) {
                 String rType = roomTypeById.get(b.getRoomId());
                 if (rType != null && !rType.isBlank()) {
                     roomTypeCounts.merge(rType, 1, Integer::sum);
@@ -1086,9 +1092,36 @@ public class CustomerCrmService {
         String favoriteAddon = findTopKey(addonCounts);
 
         return new BookingStats(
-                totalBookings, completedStays, activeBookings, cancelledCount, expiredHoldCount,
+                totalBookings, completedStays, activeBookings, cancelledCount, expiredHoldCount, noShowCount,
                 totalNights, totalSpent, averageSpend, lastStayDate, favoriteRoomType, favoriteAddon, hasConfirmed
         );
+    }
+
+    public CustomerProfile recordNoShowAndSync(Booking booking) {
+        if (booking == null) {
+            return null;
+        }
+        CustomerProfile cp = syncFromBooking(booking);
+        if (cp == null) {
+            return null;
+        }
+        String normPhone = normalizePhone(cp.getPhone());
+        String cccd = normalizeCccd(cp.getCccd());
+        String cpUserId = cp.getUserId();
+        long noShowCount = bookingRepository.findAll().stream()
+                .filter(b -> STATUS_NO_SHOW.equals(b.getStatus()))
+                .filter(b -> (!HotelDomainUtils.isBlank(cpUserId) && cpUserId.equals(b.getUserId()))
+                        || (!cccd.isEmpty() && cccd.equals(normalizeCccd(b.getCccd())))
+                        || (!normPhone.isEmpty() && normPhone.equals(normalizePhone(b.getPhone()))))
+                .count();
+        if (noShowCount >= 2 && (HotelDomainUtils.isBlank(cp.getFlagStatus()) || FLAG_NORMAL.equals(cp.getFlagStatus()))) {
+            cp.setFlagStatus(FLAG_WATCHLIST);
+            cp.setFlagReason("Tự động gắn cờ: Khách không đến (No-Show) " + noShowCount + " lần");
+            cp.setUpdatedAt(Instant.now());
+            cp = customerProfileRepository.save(cp);
+        }
+        broadcastCustomerUpdated(cp);
+        return cp;
     }
 
     private Integer computeDaysUntilBirthday(String dob) {
