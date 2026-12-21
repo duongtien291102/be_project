@@ -661,16 +661,16 @@ class BookingDateRangeAndSagaTest {
     }
 
     @Test
-    void testAntiAbuseP1_ConcurrentHoldLimit_TrustGate_AndPenaltyBan() {
+    void testVietQrHoldProtection_ConcurrentHoldLimit_TrustGate_AndPenaltyBan() {
         saveTestRoom("TEST-RM-801", "Test Suite 801", "Suite", 2_000_000.0);
         saveTestRoom("TEST-RM-802", "Test Suite 802", "Suite", 2_000_000.0);
 
-        String testUserId = "TEST-USER-P1-" + UUID.randomUUID().toString().substring(0, 8);
+        String testUserId = "TEST-USER-HOLD-" + UUID.randomUUID().toString().substring(0, 8);
         User testUser = User.builder()
                 .id(testUserId)
                 .username(testUserId.toLowerCase())
                 .password("encoded")
-                .fullName("TEST P1 User")
+                .fullName("TEST Hold User")
                 .email(testUserId.toLowerCase() + "@test.local")
                 .roleId("ROLE_USER")
                 .roles(Set.of("ROLE_USER"))
@@ -685,23 +685,23 @@ class BookingDateRangeAndSagaTest {
         try {
             UserPrincipal principal = UserPrincipal.create(testUser);
 
-            // 1. First VietQR HOLD (2 nights) succeeds; user trust is 40 (base 30 + email 10) -> max 4 held nights
+            // First VietQR HOLD (2 nights) succeeds; user trust is 40 (base 30 + email 10) -> max 4 held nights
             Booking first = bookingSagaOrchestrator.createBookingWithSaga(
-                    buildBookingRequest("TEST-BK-P1-1", "TEST-RM-801", "2027-08-10", "2027-08-12",
-                            "TEST P1 Guest", 0.0, "VietQR"),
+                    buildBookingRequest("TEST-BK-HOLD-1", "TEST-RM-801", "2027-08-10", "2027-08-12",
+                            "TEST Hold Guest", 0.0, "VietQR"),
                     principal, false, null, false, "198.51.100.10", null);
             trackedBookingIds.add(first.getId());
             assertThat(first.getStatus()).isEqualTo("Đang giữ chỗ");
 
-            // 2. Trying to hold 3 more nights (total 5 > 4) is rejected with CONCURRENT_LIMIT
+            // Trying to hold 3 more nights (total 5 > 4) is rejected with CONCURRENT_LIMIT
             assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
-                    buildBookingRequest("TEST-BK-P1-2", "TEST-RM-802", "2027-08-10", "2027-08-13",
-                            "TEST P1 Guest", 0.0, "VietQR"),
+                    buildBookingRequest("TEST-BK-HOLD-2", "TEST-RM-802", "2027-08-10", "2027-08-13",
+                            "TEST Hold Guest", 0.0, "VietQR"),
                     principal, false, null, false, "198.51.100.10", null))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("giữ chỗ đồng thời tối đa");
 
-            // 3. Record 1 expired hold penalty -> trust drops from 40 to 25 (< 40), blocking QR self-extension
+            // Record 1 expired hold penalty -> trust drops from 40 to 25 (< 40), blocking QR self-extension
             User after1 = trustScoreService.recordExpiredHoldPenalty(testUserId);
             assertThat(after1.getTrustScore()).isLessThan(40);
 
@@ -712,16 +712,16 @@ class BookingDateRangeAndSagaTest {
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("Điểm tin cậy tài khoản");
 
-            // 4. Record 2 more expired holds (total 3 in 24h) -> user gets 30-min hold ban
+            // Record 2 more expired holds (total 3 in 24h) -> user gets 30-min hold ban
             trustScoreService.recordExpiredHoldPenalty(testUserId);
             User after3 = trustScoreService.recordExpiredHoldPenalty(testUserId);
             assertThat(after3.getHoldExpiredCount24h()).isEqualTo(3);
             assertThat(after3.getHoldBannedUntil()).isAfter(Instant.now());
 
-            // 5. Next hold attempt while banned is rejected and logged as BANNED
+            // Next hold attempt while banned is rejected and logged as BANNED
             assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
-                    buildBookingRequest("TEST-BK-P1-3", "TEST-RM-802", "2027-08-20", "2027-08-21",
-                            "TEST P1 Guest", 0.0, "VietQR"),
+                    buildBookingRequest("TEST-BK-HOLD-3", "TEST-RM-802", "2027-08-20", "2027-08-21",
+                            "TEST Hold Guest", 0.0, "VietQR"),
                     principal, false, null, false, "198.51.100.10", null))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("tạm hạn chế giữ phòng");
@@ -731,7 +731,7 @@ class BookingDateRangeAndSagaTest {
                     .extracting(HoldAttempt::getOutcome)
                     .contains("SUCCESS", "CONCURRENT_LIMIT", "BANNED");
 
-            // 6. Verify 24h window reset: 2 expired holds 25h ago + 1 new expired hold -> count resets to 1, no ban
+            // Verify 24h window reset: 2 expired holds 25h ago + 1 new expired hold -> count resets to 1, no ban
             User staleWindowUser = userRepository.findById(testUserId).orElseThrow();
             staleWindowUser.setHoldExpiredCount24h(2);
             staleWindowUser.setHoldExpiredWindowStart(Instant.now().minus(25, java.time.temporal.ChronoUnit.HOURS));
@@ -749,7 +749,7 @@ class BookingDateRangeAndSagaTest {
     }
 
     @Test
-    void testPhase3P2_CircuitBreakerCritical_AndWaitlistPriorityHandoff() {
+    void testHoldCircuitBreakerCritical_AndWaitlistPriorityHandoff() {
         saveTestRoom("TEST-RM-901", "Test Suite 901", "Suite", 2_000_000.0);
         saveTestRoom("TEST-RM-902", "Test Suite 902", "Suite", 2_100_000.0);
 
@@ -758,7 +758,7 @@ class BookingDateRangeAndSagaTest {
         UserPrincipal userC = buildTestCustomer("WL-C");
 
         try {
-            // 1. Circuit Breaker CRITICAL blocks users with trust < 50
+            // Circuit Breaker CRITICAL blocks users with trust < 50
             holdCircuitBreakerService.setTestOverrideState(HoldCircuitBreakerService.CircuitState.CRITICAL);
             assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
                     buildBookingRequest("TEST-BK-CB-1", "TEST-RM-901", "2027-09-10", "2027-09-12",
@@ -768,7 +768,7 @@ class BookingDateRangeAndSagaTest {
                     .hasMessageContaining("điểm tin cậy >= 50");
             holdCircuitBreakerService.setTestOverrideState(null);
 
-            // 2. User A holds TEST-RM-901; User B registers Waitlist for same room & dates
+            // User A holds TEST-RM-901; User B registers Waitlist for same room & dates
             Booking heldByA = bookingSagaOrchestrator.createBookingWithSaga(
                     buildBookingRequest("TEST-BK-WL-A", "TEST-RM-901", "2027-09-10", "2027-09-12",
                             "TEST WL User A", 0.0, "VietQR"),
@@ -778,7 +778,7 @@ class BookingDateRangeAndSagaTest {
             WaitlistEntry wlEntry = waitlistService.registerWaitlist(userB, "TEST-RM-901", "2027-09-10", "2027-09-12");
             assertThat(wlEntry.getStatus()).isEqualTo("WAITING");
 
-            // 3. Force User A's hold to expire -> Scheduler expires hold & notifies User B
+            // Force User A's hold to expire -> Scheduler expires hold & notifies User B
             Booking storedA = bookingRepository.findById(heldByA.getId()).orElseThrow();
             storedA.setHoldExpiresAt(Instant.now().minusSeconds(60));
             bookingRepository.save(storedA);
@@ -788,7 +788,7 @@ class BookingDateRangeAndSagaTest {
             assertThat(notifiedB.getStatus()).isEqualTo("NOTIFIED");
             assertThat(notifiedB.getPriorityExpiresAt()).isAfter(Instant.now());
 
-            // 4. User C (not prioritized) tries to book during User B's priority window -> 409 Conflict with alternatives
+            // User C (not prioritized) tries to book during User B's priority window -> 409 Conflict with alternatives
             assertThatThrownBy(() -> bookingSagaOrchestrator.createBookingWithSaga(
                     buildBookingRequest("TEST-BK-WL-C", "TEST-RM-901", "2027-09-10", "2027-09-12",
                             "TEST WL User C", 0.0, "VietQR"),
@@ -803,7 +803,7 @@ class BookingDateRangeAndSagaTest {
                                 .allMatch(dto -> dto.getCurrentGuest() == null);
                     });
 
-            // 5. User B (prioritized waiter) books successfully -> waitlist entry marked CONVERTED
+            // User B (prioritized waiter) books successfully -> waitlist entry marked CONVERTED
             Booking wonByB = bookingSagaOrchestrator.createBookingWithSaga(
                     buildBookingRequest("TEST-BK-WL-B", "TEST-RM-901", "2027-09-10", "2027-09-12",
                             "TEST WL User B", 0.0, "VietQR"),

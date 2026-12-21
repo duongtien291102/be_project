@@ -220,7 +220,7 @@ class RbacSecurityMatrixTest {
     void receptionLite_getMatrix_returns200OnlyForBookingsAnd403ForRestrictedAndAdminEndpoints() throws Exception {
         UserPrincipal lite = buildPrincipal(
                 "TEST-RBAC-LITE-GET",
-                "qa_p18_lite_test",
+                "test_reception_lite",
                 "ROLE_TEST_RECEPTION_LITE",
                 "view_kpi",
                 "manage_bookings"
@@ -245,7 +245,7 @@ class RbacSecurityMatrixTest {
                     .andExpect(jsonPath("$.success").value(false));
         }
 
-        // BUG-33: authenticated user without SYSADMIN/ADMIN gets 403 (NOT 401) on /api/admin/**
+        // Authenticated user without SYSADMIN/ADMIN receives 403 (not 401) on /api/admin/**
         mockMvc.perform(get("/api/admin/users").with(user(lite)))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.success").value(false));
@@ -263,14 +263,14 @@ class RbacSecurityMatrixTest {
 
         UserPrincipal liteOnly = buildPrincipal(
                 "TEST-RBAC-LITE-W1",
-                "qa_p18_lite_w1",
+                "test_reception_lite_w1",
                 "ROLE_TEST_RECEPTION_LITE",
                 "view_kpi",
                 "manage_bookings"
         );
         UserPrincipal liteWithRoleUser = buildPrincipal(
                 "TEST-RBAC-LITE-W2",
-                "qa_p18_lite_w2",
+                "test_reception_lite_w2",
                 "ROLE_TEST_RECEPTION_LITE",
                 "ROLE_USER",
                 "view_kpi",

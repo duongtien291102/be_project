@@ -90,7 +90,7 @@ public class FinancialSummaryService {
         channels.put(CHANNEL_CASH, newChannelBreakdown(CHANNEL_CASH));
         channels.put(CHANNEL_CARD, newChannelBreakdown(CHANNEL_CARD));
 
-        // Pipeline 1: transactions overall + status + channel breakdown
+        // Aggregate overall transaction totals by status and payment channel
         List<Document> channelPipeline = Arrays.asList(
                 new Document("$project", new Document()
                         .append("amount", new Document("$ifNull", Arrays.asList("$amount", 0.0)))
@@ -187,7 +187,7 @@ public class FinancialSummaryService {
                 ? channels.get(CHANNEL_OTHER).getTotalAmount()
                 : 0.0;
 
-        // Pipeline 2: transactions monthly room vs service revenue
+        // Aggregate monthly room and service revenue from confirmed transactions
         Document firstDateToken = new Document("$arrayElemAt", Arrays.asList(
                 new Document("$split", Arrays.asList(
                         new Document("$ifNull", Arrays.asList("$date", "")),
@@ -275,7 +275,7 @@ public class FinancialSummaryService {
             monthlyTxMap.put(y + "-" + m, doc);
         }
 
-        // Pipeline 3: bookings $facet
+        // Compute monthly bookings, stayed nights, held deposits, and pending payment verifications
         Document parsedCheckIn = new Document("$ifNull", Arrays.asList(
                 new Document("$dateFromString", new Document()
                         .append("dateString", "$checkIn")
@@ -416,7 +416,7 @@ public class FinancialSummaryService {
             }
         }
 
-        // Pipeline 4: active pending deposit transactions linked to non-terminal bookings (or standalone)
+        // Count pending deposit transactions linked to active bookings or standalone records
         List<Document> activePendingTxPipeline = Arrays.asList(
                 new Document("$match", new Document("status", "Chờ xác nhận")),
                 new Document("$lookup", new Document()
@@ -439,7 +439,7 @@ public class FinancialSummaryService {
             pendingDepositTransactionCount = toLong(pendingTxCountDoc.get("count"));
         }
 
-        // Assemble yearly & monthly series (2024–2026+)
+        // Build continuous yearly and monthly summary series with occupancy and ADR
         long roomCount = mongoTemplate.getCollection("rooms").countDocuments();
         List<YearlyRevenue> yearlyList = new ArrayList<>();
         List<MonthlyRevenue> monthlyList = new ArrayList<>();

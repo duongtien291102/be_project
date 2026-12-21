@@ -75,7 +75,7 @@ public class BookingSagaOrchestrator {
     private final WaitlistService waitlistService;
     private final BookingPriorityQueueService bookingPriorityQueueService;
 
-    @Value("${app.booking.hold-ttl-seconds:30}")
+    @Value("${app.booking.hold-ttl-seconds:120}")
     private long holdTtlSeconds;
 
     public Booking createBookingWithSaga(
@@ -309,7 +309,7 @@ public class BookingSagaOrchestrator {
                 .build();
         saga = bookingSagaRepository.save(saga);
 
-        // Step 1: Atomic room-night lock acquisition
+        // Acquire atomic room-night inventory locks for the requested stay range
         recordStep(saga, "LOCK_INVENTORY", "FORWARD", "STARTED",
                 "Khóa từng đêm phòng [" + checkInDate + ", " + checkOutDate + ") với chế độ " + lockType);
         try {
@@ -333,7 +333,7 @@ public class BookingSagaOrchestrator {
             throw ex;
         }
 
-        // Step 2 & Step 3: Booking creation + payment initialization with reverse compensation
+        // Persist booking record and initialize payment, rolling back in reverse order on failure
         Booking savedBooking = null;
         String failingStep = "CREATE_BOOKING";
         try {
@@ -360,7 +360,7 @@ public class BookingSagaOrchestrator {
             saga.setUpdatedAt(Instant.now());
             bookingSagaRepository.save(saga);
 
-            // Reverse order compensation
+            // Compensate completed saga steps in reverse order
             int cancelledTxs = paymentSagaService.compensateCancelPendingTransactions(bookingId);
             recordStep(saga, "INITIALIZE_PAYMENT", "COMPENSATE", "COMPENSATED",
                     "Đã hủy " + cancelledTxs + " giao dịch chờ xử lý");
@@ -399,7 +399,7 @@ public class BookingSagaOrchestrator {
             throw new IllegalStateException("Không thể hoàn tất đặt phòng", ex);
         }
 
-        // Step 4: Sync today's room status & broadcast realtime events
+        // Recompute today's room status and publish realtime booking events
         recordStep(saga, "SYNC_ROOM_STATUS", "FORWARD", "STARTED", "Đồng bộ trạng thái phòng hôm nay");
         roomAvailabilityService.recomputeTodayRoomStatus(room.getId());
         recordStep(saga, "SYNC_ROOM_STATUS", "FORWARD", "COMPLETED", "Đã đồng bộ trạng thái phòng hôm nay");

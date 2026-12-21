@@ -185,7 +185,7 @@ class FinanceAndBookingAuditTest {
     void nonExistentEndpoint_returns404Not500() throws Exception {
         UserPrincipal sysAdmin = buildPrincipal("TEST-SYSADMIN-2", "test_sysadmin2", "ROLE_SYSADMIN");
 
-        mockMvc.perform(get("/api/public/does-not-exist-qa").with(user(sysAdmin)))
+        mockMvc.perform(get("/api/public/does-not-exist").with(user(sysAdmin)))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.success").value(false));
     }
@@ -283,7 +283,7 @@ class FinanceAndBookingAuditTest {
     }
 
     @Test
-    void bug36_staffBookingAndChangeRoom_synchronizesDepositAmountWithoutDanglingUncollectedDeposit() throws Exception {
+    void staffBookingAndChangeRoom_synchronizesDepositAmountWithoutUncollectedDeposit() throws Exception {
         Instant now = Instant.now();
         roomRepository.save(Room.builder()
                 .id(TEST_ROOM_ID)
@@ -307,7 +307,7 @@ class FinanceAndBookingAuditTest {
                 .build());
 
         UserPrincipal sysAdmin = buildPrincipal(
-                "TEST-SYSADMIN-BUG36", "test_sysadmin_bug36",
+                "TEST-SYSADMIN-DEPOSIT", "test_sysadmin_deposit",
                 "ROLE_SYSADMIN", "ROLE_ADMIN", "create_booking", "room_checkin_checkout", "manage_bookings");
 
         // 1. Staff creates booking without collecting deposit (status Chờ check-in, paidAmount 0)
@@ -352,13 +352,13 @@ class FinanceAndBookingAuditTest {
                 .andExpect(jsonPath("$.data.depositAmount").value(0.0));
 
         // 2. Customer VietQR hold (Đang giữ chỗ, DEPOSIT_50) -> change-room updates depositAmount to 50% of new total
-        String testUserId = "TEST-FIN-USER-B36-" + UUID.randomUUID().toString().substring(0, 6);
+        String testUserId = "TEST-FIN-USER-HOLD-" + UUID.randomUUID().toString().substring(0, 6);
         trackedUserIds.add(testUserId);
         User customerEntity = User.builder()
                 .id(testUserId)
                 .username(testUserId.toLowerCase())
                 .password("encoded")
-                .fullName("TEST Audit Customer B36")
+                .fullName("TEST Audit Customer Hold")
                 .email(testUserId.toLowerCase() + "@test.local")
                 .roleId("ROLE_USER")
                 .roles(Set.of("ROLE_USER"))
@@ -406,7 +406,7 @@ class FinanceAndBookingAuditTest {
     }
 
     @Test
-    void bug37_manualServiceTxCategoryAndDynamicYear2027SummaryAndCompletedNights() throws Exception {
+    void manualServiceTransactionCategory_separatesServiceRevenueAndIncludesFutureYearSummary() throws Exception {
         Instant now = Instant.now();
         roomRepository.save(Room.builder()
                 .id(TEST_ROOM_ID)
@@ -420,7 +420,7 @@ class FinanceAndBookingAuditTest {
                 .build());
 
         UserPrincipal sysAdmin = buildPrincipal(
-                "TEST-SYSADMIN-BUG37", "test_sysadmin_bug37",
+                "TEST-SYSADMIN-SUMMARY", "test_sysadmin_summary",
                 "ROLE_SYSADMIN", "ROLE_ADMIN", "create_booking", "room_checkin_checkout", "manage_finances", "view_revenue");
 
         // Snapshot summary before creating 2027 booking & service TX
