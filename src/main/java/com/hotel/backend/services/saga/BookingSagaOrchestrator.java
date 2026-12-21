@@ -9,6 +9,7 @@ import com.hotel.backend.models.Room;
 import com.hotel.backend.models.Transaction;
 import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.repositories.BookingSagaRepository;
+import com.hotel.backend.services.CustomerCrmService;
 import com.hotel.backend.services.RoomAvailabilityService;
 import com.hotel.backend.services.WaitlistService;
 import com.hotel.backend.utils.HotelDomainUtils;
@@ -41,6 +42,7 @@ public class BookingSagaOrchestrator {
     private final SagaEventPublisher sagaEventPublisher;
     private final BookingPaymentSagaHandler bookingPaymentSagaHandler;
     private final BookingModificationSagaHandler bookingModificationSagaHandler;
+    private final CustomerCrmService customerCrmService;
 
     public Booking createBookingWithSaga(
             Booking request,
@@ -110,10 +112,23 @@ public class BookingSagaOrchestrator {
                 : request.getId().trim();
         request.setId(bookingId);
 
-        boolean isVietQrHold = bookingCommandService.isVietQrHoldBooking(request, room, nights, isStaff);
-        String lockType = isVietQrHold ? "HOLD" : "CONFIRMED";
         String userId = currentUser != null ? currentUser.getId() : null;
         Instant now = Instant.now();
+
+        CustomerCrmService.LoyaltyPricingInfo loyaltyInfo;
+        try {
+            loyaltyInfo = customerCrmService.resolveLoyaltyForBooking(
+                    !isStaff ? userId : request.getUserId(),
+                    request.getCccd(),
+                    request.getPhone());
+        } catch (Exception ex) {
+            log.warn("Could not resolve loyalty tier for booking {}: {}", bookingId, ex.getMessage());
+            loyaltyInfo = CustomerCrmService.LoyaltyPricingInfo.defaultNew();
+        }
+        int loyaltyDiscountPercent = loyaltyInfo.discountPercent();
+
+        boolean isVietQrHold = bookingCommandService.isVietQrHoldBooking(request, room, nights, isStaff, loyaltyDiscountPercent);
+        String lockType = isVietQrHold ? "HOLD" : "CONFIRMED";
 
         if (!isStaff) {
             var blockingWaiter = waitlistService.findBlockingPriorityWaiter(
@@ -133,7 +148,7 @@ public class BookingSagaOrchestrator {
         int trustScore = policy.trustScore();
         long effectiveHoldTtl = policy.effectiveHoldTtlSeconds();
 
-        double serverTotalAmount = bookingCommandService.calculateServerTotalAmount(request, room, nights, isStaff);
+        double serverTotalAmount = bookingCommandService.calculateServerTotalAmount(request, room, nights, isStaff, loyaltyDiscountPercent);
         BookingPriorityQueueService.QueueDecision queueDecision = bookingPriorityQueueService.awaitTurn(
                 room.getId(),
                 checkInDate,
@@ -200,7 +215,7 @@ public class BookingSagaOrchestrator {
             sagaEventPublisher.recordStep(saga, "CREATE_BOOKING", "FORWARD", "STARTED",
                     "Lưu thông tin đơn đặt phòng " + bookingId);
             savedBooking = bookingCommandService.createBookingRecord(
-                    sagaId, trimmedIdempotencyKey, request, room, currentUser, isStaff, holdExpiresAt);
+                    sagaId, trimmedIdempotencyKey, request, room, currentUser, isStaff, holdExpiresAt, loyaltyInfo);
             sagaEventPublisher.recordStep(saga, "CREATE_BOOKING", "FORWARD", "COMPLETED",
                     "Đã tạo đơn đặt phòng trạng thái: " + savedBooking.getStatus());
 
@@ -272,6 +287,12 @@ public class BookingSagaOrchestrator {
 
         String eventType = "Đang giữ chỗ".equals(savedBooking.getStatus()) ? "BOOKING_HELD" : "BOOKING_CREATED";
         sagaEventPublisher.broadcastBookingEvent(eventType, savedBooking);
+
+        try {
+            customerCrmService.syncFromBooking(savedBooking);
+        } catch (Exception ex) {
+            log.warn("Non-fatal CRM sync failure after creating booking {}: {}", savedBooking.getId(), ex.getMessage());
+        }
 
         if (isVietQrHold) {
             bookingHoldPolicyService.recordHoldAttempt(userId, clientIp, room.getId(), checkInDate.toString(), checkOutDate.toString(),
