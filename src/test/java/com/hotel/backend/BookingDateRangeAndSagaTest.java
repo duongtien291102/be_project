@@ -891,7 +891,7 @@ class BookingDateRangeAndSagaTest {
                 .build();
         roomRepository.save(occupiedRoom);
 
-        // Checked-in booking whose original checkout date is today (no lock for tonight, yet guest has not checked out)
+        // Checked-in booking covering today (no lock for tonight, guest is currently staying)
         Booking checkedInBooking = Booking.builder()
                 .id("TEST-BK-OCC-1")
                 .roomId("TEST-RM-701")
@@ -899,8 +899,8 @@ class BookingDateRangeAndSagaTest {
                 .customerName("OCCUPIED GUEST")
                 .phone("0900000002")
                 .checkIn(today.minusDays(2).toString())
-                .checkOut(today.toString())
-                .nights(2)
+                .checkOut(today.plusDays(1).toString())
+                .nights(3)
                 .status("Đã check-in")
                 .totalAmount(5_000_000.0)
                 .paidAmount(2_500_000.0)
@@ -1201,9 +1201,14 @@ class BookingDateRangeAndSagaTest {
 
             bookingHoldExpiryScheduler.sweepExpiredBookingHolds();
 
-            Booking expired = bookingRepository.findById(held.getId()).orElseThrow();
-            assertThat(expired.getStatus()).isEqualTo("Hết hạn giữ chỗ");
-            assertThat(roomNightLockRepository.findByBookingId(held.getId())).isEmpty();
+            Booking afterSweep = bookingRepository.findById(held.getId()).orElseThrow();
+            assertThat(afterSweep.getStatus()).isEqualTo("Chờ xác nhận thanh toán");
+            List<RoomNightLock> locksAfterSweep = roomNightLockRepository.findByBookingId(held.getId());
+            assertThat(locksAfterSweep).isNotEmpty();
+            assertThat(locksAfterSweep).allSatisfy(lock -> {
+                assertThat(lock.getLockType()).isEqualTo("HOLD");
+                assertThat(lock.getExpiresAt()).isAfter(Instant.now().plus(23, ChronoUnit.HOURS));
+            });
 
             User userAfterExpiry = userRepository.findById(testUserId).orElseThrow();
             assertThat(userAfterExpiry.getHoldExpiredCount24h()).isZero();
