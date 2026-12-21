@@ -89,6 +89,13 @@ public class Booking {
     private Instant cancelledAt;
     private Integer guestCount;
 
+    // Loyalty discount snapshot applied server-side when creating the booking
+    private String appliedLoyaltyTier;
+    @Builder.Default
+    private Integer loyaltyDiscountPercent = 0;
+    @Builder.Default
+    private Double loyaltyDiscountAmount = 0.0;
+
     @Transient
     private String profileCccdFront;
 
@@ -97,4 +104,16 @@ public class Booking {
 
     @Transient
     private Boolean cccdFromProfile;
+
+    @Transient
+    private String customerProfileId;
+
+    @Transient
+    private String customerTier;
+
+    @Transient
+    private Integer customerCompletedStays;
+
+    @Transient
+    private String customerFlagStatus;
 }
