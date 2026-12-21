@@ -36,6 +36,13 @@ public class AuthResponse {
     private String cccdFront;
     private String cccdBack;
     private Long profileVersion;
+    private Integer loginCount;
+    private boolean returningLogin;
+    private String customerProfileId;
+    private String loyaltyTier;
+    private Integer loyaltyDiscountPercent;
+    private Integer completedStays;
+    private Double totalSpent;
     private Set<String> roles;
     private Map<String, Boolean> effectivePermissions;
 }
