@@ -69,6 +69,12 @@ public class TrustScoreService {
             if (hasConfirmed) {
                 score += 25;
             }
+            long noShowCount = userBookings.stream()
+                    .filter(b -> "Không đến".equals(b.getStatus()))
+                    .count();
+            if (noShowCount > 0) {
+                score -= (int) Math.min(60L, noShowCount * 20L);
+            }
         }
 
         int expired24h = getEffectiveExpiredCount24h(user, now);
@@ -102,6 +108,21 @@ public class TrustScoreService {
         if (userId != null) {
             trustScoreCache.remove(userId);
         }
+    }
+
+    public User recordNoShowPenalty(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return null;
+        }
+        return userRepository.findById(userId).map(user -> {
+            int updatedScore = calculateTrustScore(user);
+            user.setTrustScore(updatedScore);
+            user.setUpdatedAt(Instant.now());
+            User saved = userRepository.save(user);
+            trustScoreCache.put(userId, new CachedScore(updatedScore, System.currentTimeMillis() + CACHE_TTL_MS));
+            log.warn("Recorded no-show penalty for user {}: trustScore={}", userId, updatedScore);
+            return saved;
+        }).orElse(null);
     }
 
     public User recordExpiredHoldPenalty(String userId) {
