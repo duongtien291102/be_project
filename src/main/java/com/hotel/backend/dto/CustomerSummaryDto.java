@@ -45,6 +45,7 @@ public class CustomerSummaryDto {
     private int activeBookings;
     private int cancelledCount;
     private int expiredHoldCount;
+    private int noShowCount;
     private int totalNights;
     private double totalSpent;
     private double averageSpend;
