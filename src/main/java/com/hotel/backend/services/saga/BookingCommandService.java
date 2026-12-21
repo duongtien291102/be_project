@@ -288,6 +288,25 @@ public class BookingCommandService {
         request.setSagaId(sagaId);
         request.setIdempotencyKey((idempotencyKey != null && !idempotencyKey.isBlank()) ? idempotencyKey.trim() : null);
 
+        if (request.getCancellationPolicyCode() == null || request.getCancellationPolicyCode().isBlank()) {
+            request.setCancellationPolicyCode("FLEXIBLE_72H");
+        }
+        if (request.getRescheduleCount() == null) {
+            request.setRescheduleCount(0);
+        }
+        if (request.getCancellationFee() == null) {
+            request.setCancellationFee(0.0);
+        }
+        if (request.getRefundAmount() == null) {
+            request.setRefundAmount(0.0);
+        }
+        if (request.getRefundStatus() == null || request.getRefundStatus().isBlank()) {
+            request.setRefundStatus("NONE");
+        }
+        if (request.getCreditBalance() == null) {
+            request.setCreditBalance(0.0);
+        }
+
         Instant now = Instant.now();
         if (request.getCreatedAtInstant() == null) {
             request.setCreatedAtInstant(now);
