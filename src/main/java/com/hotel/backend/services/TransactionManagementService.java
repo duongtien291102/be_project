@@ -101,7 +101,24 @@ public class TransactionManagementService {
         });
     }
 
+    private static final java.util.Set<String> VALID_TX_METHODS = java.util.Set.of(
+            "VietQR", "Tiền mặt", "Thẻ tín dụng", "Thẻ POS", "POS", "Chuyển khoản"
+    );
+    private static final java.util.Set<String> VALID_TX_STATUSES = java.util.Set.of(
+            "Đã hoàn tất", "Chờ xác nhận", "Chờ thanh toán", "Đã hủy", "Thành công"
+    );
+    private static final java.util.Set<String> VALID_TX_CATEGORIES = java.util.Set.of(
+            "SERVICE", "ROOM", "DEPOSIT", "REFUND", "PENALTY", "ADJUSTMENT"
+    );
+
     public Transaction createTransaction(Transaction tx, UserPrincipal currentUser) {
+        HotelDomainUtils.validateFiniteAmount(tx.getAmount(), 1.0, 10_000_000_000.0, "Số tiền giao dịch");
+        HotelDomainUtils.validateHumanName(tx.getCustomerName(), "Tên khách hàng");
+        if (HotelDomainUtils.isBlank(tx.getMethod()) || !VALID_TX_METHODS.contains(tx.getMethod().trim())) {
+            throw new IllegalArgumentException("Phương thức thanh toán không hợp lệ: " + tx.getMethod());
+        }
+        tx.setMethod(tx.getMethod().trim());
+
         boolean hasFinanceAuthority = HotelDomainUtils.hasAnyAuthority(currentUser,
                 "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "ROLE_RECEPTIONIST", "ROLE_CASHIER",
                 "manage_finances", "room_checkin_checkout");
@@ -115,8 +132,11 @@ public class TransactionManagementService {
             if (!HotelDomainUtils.isBookingOwnedBy(linkedBooking, currentUser)) {
                 throw new AccessDeniedException("Bạn không có quyền ghi nhận giao dịch cho đơn của khách hàng khác.");
             }
-            if ("Đã hủy".equals(linkedBooking.getStatus()) || "Hết hạn giữ chỗ".equals(linkedBooking.getStatus())) {
-                throw new IllegalArgumentException("Đơn đặt phòng đã bị hủy hoặc hết hạn giữ chỗ, không thể tạo giao dịch thanh toán.");
+            if ("Đã hủy".equals(linkedBooking.getStatus())
+                    || "Hết hạn giữ chỗ".equals(linkedBooking.getStatus())
+                    || "Đã hoàn thành".equals(linkedBooking.getStatus())
+                    || "Không đến".equals(linkedBooking.getStatus())) {
+                throw new IllegalArgumentException("Đơn đặt phòng không ở trạng thái cho phép tạo giao dịch thanh toán.");
             }
             if ("Đang giữ chỗ".equals(linkedBooking.getStatus())) {
                 Map<String, Object> confirmResult = bookingSagaOrchestrator.confirmCustomerQrPaymentSaga(
@@ -125,15 +145,24 @@ public class TransactionManagementService {
             }
             // Self-reported online VietQR transfers must be verified by staff before counting as completed
             tx.setMethod("VietQR");
+            tx.setDirection("IN");
+            tx.setCategory("ROOM");
             tx.setStatus("Chờ xác nhận");
             double maxAllowed = linkedBooking.getTotalAmount() != null ? linkedBooking.getTotalAmount() : 0.0;
             tx.setAmount(Math.min(Math.max(0.0, tx.getAmount()), maxAllowed));
             tx.setStaff("Cổng Online VietQR");
         } else if (HotelDomainUtils.isBlank(tx.getStatus())) {
             tx.setStatus("Đã hoàn tất");
+        } else {
+            String trimmedStatus = tx.getStatus().trim();
+            if (!VALID_TX_STATUSES.contains(trimmedStatus)) {
+                throw new IllegalArgumentException("Trạng thái giao dịch không hợp lệ: " + tx.getStatus());
+            }
+            tx.setStatus(trimmedStatus);
         }
 
         normalizeTransactionMetadata(tx);
+        tx.setCreatedAtInstant(Instant.now());
         Transaction saved = transactionRepository.save(tx);
         reconcileBookingPaidAmount(saved);
         broadcastTransactionCreated(saved);
@@ -184,21 +213,21 @@ public class TransactionManagementService {
     private void normalizeTransactionMetadata(Transaction tx) {
         if (!HotelDomainUtils.isBlank(tx.getCategory())) {
             String normalizedCat = tx.getCategory().trim().toUpperCase();
-            if ("SERVICE".equals(normalizedCat)
-                    || "ROOM".equals(normalizedCat)
-                    || "REFUND".equals(normalizedCat)
-                    || "PENALTY".equals(normalizedCat)) {
-                tx.setCategory(normalizedCat);
-            } else {
-                tx.setCategory(null);
+            if (!VALID_TX_CATEGORIES.contains(normalizedCat)) {
+                throw new IllegalArgumentException("Danh mục giao dịch không hợp lệ: " + tx.getCategory());
             }
+            tx.setCategory(normalizedCat);
         } else {
             tx.setCategory(null);
         }
-        if ("OUT".equalsIgnoreCase(tx.getDirection()) || "REFUND".equalsIgnoreCase(tx.getCategory())) {
-            tx.setDirection("OUT");
+        if (!HotelDomainUtils.isBlank(tx.getDirection())) {
+            String normalizedDir = tx.getDirection().trim().toUpperCase();
+            if (!"IN".equals(normalizedDir) && !"OUT".equals(normalizedDir)) {
+                throw new IllegalArgumentException("Chiều giao dịch không hợp lệ (chấp nhận: IN hoặc OUT).");
+            }
+            tx.setDirection("REFUND".equalsIgnoreCase(tx.getCategory()) ? "OUT" : normalizedDir);
         } else {
-            tx.setDirection("IN");
+            tx.setDirection("REFUND".equalsIgnoreCase(tx.getCategory()) ? "OUT" : "IN");
         }
         if (HotelDomainUtils.isBlank(tx.getId()) || transactionRepository.existsById(tx.getId())) {
             tx.setId(HotelDomainUtils.generateUniqueId("TX-", transactionRepository::existsById));

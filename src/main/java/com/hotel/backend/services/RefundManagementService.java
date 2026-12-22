@@ -137,7 +137,9 @@ public class RefundManagementService {
                 throw new IllegalArgumentException("Vui lòng nhập lý do điều chỉnh phí phạt khi duyệt hoàn tiền.");
             }
             double originalPaid = rf.getOriginalPaidAmount() != null ? rf.getOriginalPaidAmount() : 0.0;
-            double newPenalty = Math.min(originalPaid, Math.max(0.0, req.getOverrideFeeAmount()));
+            HotelDomainUtils.validateFiniteAmount(
+                    req.getOverrideFeeAmount(), 0.0, originalPaid, "Phí khấu trừ điều chỉnh");
+            double newPenalty = req.getOverrideFeeAmount();
             rf.setPenaltyAmount(newPenalty);
             rf.setRefundableAmount(Math.max(0.0, originalPaid - newPenalty));
             rf.setOverrideApplied(true);
@@ -195,6 +197,12 @@ public class RefundManagementService {
         String requestedMethod = req != null && !HotelDomainUtils.isBlank(req.getRefundMethod())
                 ? req.getRefundMethod().trim()
                 : (!HotelDomainUtils.isBlank(rf.getRefundMethod()) ? rf.getRefundMethod() : "VietQR");
+        java.util.Set<String> validRefundMethods = java.util.Set.of(
+                "VietQR", "Chuyển khoản", "Tiền mặt", "Thẻ tín dụng", METHOD_CREDIT_VOUCHER
+        );
+        if (!validRefundMethods.contains(requestedMethod)) {
+            throw new IllegalArgumentException("Phương thức hoàn tiền không hợp lệ: " + requestedMethod);
+        }
         String transferRef = req != null ? trimToNull(req.getBankTransferRef()) : null;
         double amount = rf.getRefundableAmount() != null ? Math.max(0.0, rf.getRefundableAmount()) : 0.0;
 

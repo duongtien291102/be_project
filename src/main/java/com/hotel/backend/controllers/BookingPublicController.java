@@ -43,6 +43,11 @@ public class BookingPublicController {
     private static final String STATUS_EXPIRED = "Hết hạn giữ chỗ";
     private static final String STATUS_NO_SHOW = "Không đến";
 
+    private static final java.util.Set<String> VALID_BOOKING_STATUSES = java.util.Set.of(
+            STATUS_HOLD, STATUS_PENDING_PAYMENT, STATUS_PENDING_CHECKIN, STATUS_CHECKED_IN,
+            STATUS_COMPLETED, STATUS_CANCELLED, STATUS_EXPIRED, STATUS_NO_SHOW
+    );
+
     private final BookingRepository bookingRepository;
     private final BookingQueryService bookingQueryService;
     private final BookingSagaOrchestrator bookingSagaOrchestrator;
@@ -118,21 +123,25 @@ public class BookingPublicController {
             @RequestParam(required = false) Double paidAmount,
             @RequestParam(required = false) Double remainingAmount,
             @RequestParam(required = false) Double minibar,
-            @RequestBody(required = false) BookingStatusUpdateRequest body,
+            @Valid @RequestBody(required = false) BookingStatusUpdateRequest body,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         return bookingRepository.findById(id).map(booking -> {
             if (HotelDomainUtils.isBlank(status)) {
                 throw new IllegalArgumentException("Trạng thái đích không được để trống.");
             }
+            if (!VALID_BOOKING_STATUSES.contains(status.trim())) {
+                throw new IllegalArgumentException("Trạng thái đơn đặt phòng không hợp lệ: " + status);
+            }
+            String normalizedStatus = status.trim();
             boolean isStaff = HotelDomainUtils.isStaffBookingHandler(currentUser);
-            authorizeStatusChange(booking, status, isStaff, currentUser);
+            authorizeStatusChange(booking, normalizedStatus, isStaff, currentUser);
             String currentStatus = booking.getStatus();
-            validateStatusTransition(currentStatus, status, isStaff);
+            validateStatusTransition(currentStatus, normalizedStatus, isStaff);
 
             Double effectiveMinibar = minibar != null ? minibar : (body != null ? body.getMinibar() : null);
             validateMinibar(effectiveMinibar, isStaff);
 
-            Booking updated = applyStatusUpdate(booking, id, status, effectiveMinibar, isStaff);
+            Booking updated = applyStatusUpdate(booking, id, normalizedStatus, effectiveMinibar, isStaff);
             String minibarSuffix = (effectiveMinibar != null && effectiveMinibar > 0)
                     ? " · Minibar: " + HotelDomainUtils.formatVnd(effectiveMinibar)
                     : "";
@@ -141,7 +150,7 @@ public class BookingPublicController {
                     "BOOKING",
                     id,
                     "Đổi trạng thái đơn " + id + " (Phòng " + booking.getRoomId() + "): "
-                            + currentStatus + " → " + status + minibarSuffix
+                            + currentStatus + " → " + normalizedStatus + minibarSuffix
             );
             return ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái thành công", updated));
         }).orElse(ResponseEntity.notFound().build());
@@ -167,7 +176,12 @@ public class BookingPublicController {
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'cancel_booking')")
     @DeleteMapping("/bookings/{id}")
     public ResponseEntity<ApiResponse<Void>> deleteBooking(@PathVariable String id) {
-        String roomId = bookingRepository.findById(id).map(Booking::getRoomId).orElse(null);
+        Booking existing = bookingRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy đơn đặt phòng cần xóa."));
+        if (STATUS_CHECKED_IN.equals(existing.getStatus())) {
+            throw new IllegalStateException("Không thể xóa đơn đặt phòng đang có khách lưu trú (Đã check-in).");
+        }
+        String roomId = existing.getRoomId();
         bookingRepository.deleteById(id);
         inventoryLockService.releaseRoomNights(id);
         if (roomId != null) {
@@ -247,6 +261,9 @@ public class BookingPublicController {
         }
         if (!Double.isFinite(minibar) || minibar < 0.0) {
             throw new IllegalArgumentException("Phí minibar không hợp lệ (không được âm).");
+        }
+        if (minibar > 1_000_000_000.0) {
+            throw new IllegalArgumentException("Phí minibar vượt quá giới hạn tối đa (1.000.000.000 ₫).");
         }
     }
 

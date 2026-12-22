@@ -150,6 +150,14 @@ public class BookingRescheduleSagaHandler {
         String overpaymentAction = !HotelDomainUtils.isBlank(request.getOverpaymentAction())
                 ? request.getOverpaymentAction().trim().toUpperCase()
                 : "KEEP_CREDIT";
+        if (!"KEEP_CREDIT".equals(overpaymentAction) && !"REFUND".equals(overpaymentAction)) {
+            throw new IllegalArgumentException("Phương thức xử lý tiền thừa không hợp lệ (chấp nhận: KEEP_CREDIT hoặc REFUND).");
+        }
+        HotelDomainUtils.validateBookingHorizon(newCheckIn);
+        if ("REFUND".equals(overpaymentAction)) {
+            HotelDomainUtils.validateBankDetails(
+                    request.getBankName(), request.getBankAccountNo(), request.getBankAccountName(), false);
+        }
 
         booking.setPreviousCheckIn(oldCheckInStr);
         booking.setPreviousCheckOut(oldCheckOutStr);

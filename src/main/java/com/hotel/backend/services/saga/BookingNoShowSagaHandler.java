@@ -70,12 +70,20 @@ public class BookingNoShowSagaHandler {
                 if (HotelDomainUtils.isBlank(request.getOverrideReason())) {
                     throw new IllegalArgumentException("Vui lòng nhập lý do điều chỉnh phí No-Show.");
                 }
-                penalty = Boolean.TRUE.equals(request.getWaiveFee())
-                        ? 0.0
-                        : Math.min(paidAmount, Math.max(0.0, request.getOverrideFeeAmount()));
+                if (Boolean.TRUE.equals(request.getWaiveFee())) {
+                    penalty = 0.0;
+                } else {
+                    HotelDomainUtils.validateFiniteAmount(
+                            request.getOverrideFeeAmount(), 0.0, paidAmount, "Phí no-show điều chỉnh");
+                    penalty = request.getOverrideFeeAmount();
+                }
                 overrideApplied = true;
                 overrideReason = request.getOverrideReason().trim();
             }
+        }
+        if (request != null) {
+            HotelDomainUtils.validateBankDetails(
+                    request.getBankName(), request.getBankAccountNo(), request.getBankAccountName(), true);
         }
 
         double refundable = Math.max(0.0, paidAmount - penalty);

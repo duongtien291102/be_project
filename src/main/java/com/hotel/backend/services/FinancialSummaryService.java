@@ -141,6 +141,15 @@ public class FinancialSummaryService {
             Integer year,
             Integer month,
             String search) {
+        if (year != null && (year < 1900 || year > 2200)) {
+            throw new IllegalArgumentException("Năm lọc giao dịch không hợp lệ (1900–2200).");
+        }
+        if (month != null && (month < 1 || month > 12)) {
+            throw new IllegalArgumentException("Tháng lọc giao dịch phải từ 1 đến 12.");
+        }
+        if (search != null && search.length() > 150) {
+            throw new IllegalArgumentException("Từ khóa tìm kiếm không được vượt quá 150 ký tự.");
+        }
         int safePage = Math.max(0, page);
         int safeSize = Math.min(Math.max(1, size), 200);
         List<Criteria> criteriaList = FinancialAggregationHelper.buildTransactionFilterCriteria(

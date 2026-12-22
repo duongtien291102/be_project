@@ -2,8 +2,10 @@ package com.hotel.backend.controllers;
 
 import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.ApiResponse;
+import com.hotel.backend.dto.WaitlistRequest;
 import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.services.WaitlistService;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -17,7 +19,6 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
-import java.util.Map;
 
 @RestController
 @RequestMapping("/api/public")
@@ -29,12 +30,10 @@ public class WaitlistPublicController {
     @PreAuthorize("isAuthenticated()")
     @PostMapping("/waitlist")
     public ResponseEntity<ApiResponse<WaitlistEntry>> registerWaitlist(
-            @RequestBody Map<String, String> payload,
+            @Valid @RequestBody WaitlistRequest payload,
             @AuthenticationPrincipal UserPrincipal currentUser) {
-        String roomId = payload != null ? payload.get("roomId") : null;
-        String checkIn = payload != null ? payload.get("checkIn") : null;
-        String checkOut = payload != null ? payload.get("checkOut") : null;
-        WaitlistEntry entry = waitlistService.registerWaitlist(currentUser, roomId, checkIn, checkOut);
+        WaitlistEntry entry = waitlistService.registerWaitlist(
+                currentUser, payload.getRoomId(), payload.getCheckIn(), payload.getCheckOut());
         return ResponseEntity.ok(ApiResponse.ok("Đã đăng ký danh sách chờ thành công", entry));
     }
 

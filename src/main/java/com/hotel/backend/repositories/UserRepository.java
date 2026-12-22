@@ -15,6 +15,8 @@ public interface UserRepository extends MongoRepository<User, String> {
     List<User> findAllByCccd(String cccd);
     boolean existsByUsername(String username);
     boolean existsByEmail(String email);
+    boolean existsByEmailIgnoreCase(String email);
+    Optional<User> findByEmailIgnoreCase(String email);
     boolean existsByPhone(String phone);
     boolean existsByCccd(String cccd);
 }

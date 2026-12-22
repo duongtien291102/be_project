@@ -4,6 +4,7 @@ import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.RoomAvailabilityDto;
 import com.hotel.backend.dto.RoomCalendarDto;
 import com.hotel.backend.models.Room;
+import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
@@ -24,7 +25,15 @@ public class RoomManagementService {
     public record RoomSaveResult(Room room, String message) {
     }
 
+    private static final List<String> ACTIVE_BOOKING_STATUSES = List.of(
+            "Đang giữ chỗ",
+            "Chờ xác nhận thanh toán",
+            "Chờ check-in",
+            "Đã check-in"
+    );
+
     private final RoomRepository roomRepository;
+    private final BookingRepository bookingRepository;
     private final RoomAvailabilityService roomAvailabilityService;
     private final RealtimeNotificationService realtimeNotificationService;
     private final AuditLogService auditLogService;
@@ -84,9 +93,13 @@ public class RoomManagementService {
             return new RoomSaveResult(saved, "Cập nhật trạng thái phòng thành công");
         }
 
-        if (room.getCreatedAt() == null) {
-            room.setCreatedAt(existingOpt.map(Room::getCreatedAt).orElseGet(Instant::now));
+        if (room.getPrice() == null || !Double.isFinite(room.getPrice())) {
+            throw new IllegalArgumentException("Giá phòng phải là một số hợp lệ.");
         }
+        HotelDomainUtils.validateFiniteAmount(room.getPrice(), existingOpt.isEmpty() ? 1.0 : 0.0, 1_000_000_000.0, "Giá phòng");
+        HotelDomainUtils.validateImagePayload(room.getImage(), 3000000, false, "Hình ảnh phòng");
+
+        room.setCreatedAt(existingOpt.map(Room::getCreatedAt).orElseGet(Instant::now));
         if ("Đang dọn".equalsIgnoreCase(room.getStatus()) || "Bảo trì".equalsIgnoreCase(room.getStatus())) {
             room.setCurrentGuest(null);
         }
@@ -137,6 +150,15 @@ public class RoomManagementService {
     }
 
     public void deleteRoom(String id) {
+        if (HotelDomainUtils.isBlank(id)) {
+            throw new IllegalArgumentException("Mã phòng không được để trống.");
+        }
+        if (!roomRepository.existsById(id)) {
+            throw new IllegalArgumentException("Không tìm thấy phòng cần xóa.");
+        }
+        if (!bookingRepository.findByRoomIdAndStatusIn(id, ACTIVE_BOOKING_STATUSES).isEmpty()) {
+            throw new IllegalStateException("Không thể xóa phòng đang có đơn đặt phòng hoạt động.");
+        }
         roomRepository.deleteById(id);
         realtimeNotificationService.broadcast("ROOM_DELETED", Map.of("id", id));
         auditLogService.log("DELETE_ROOM", "ROOM", id, "Xóa phòng " + id);

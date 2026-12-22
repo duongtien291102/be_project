@@ -67,8 +67,15 @@ public class RoomAvailabilityService {
         if (checkIn.isBefore(LocalDate.now(HOTEL_ZONE))) {
             throw new IllegalArgumentException("Ngày nhận phòng không được ở trong quá khứ.");
         }
+        HotelDomainUtils.validateBookingHorizon(checkIn);
+        if (guests != null && (guests <= 0 || guests > 50)) {
+            throw new IllegalArgumentException("Số lượng khách tìm kiếm phải từ 1 đến 50 người.");
+        }
 
         int nights = (int) ChronoUnit.DAYS.between(checkIn, checkOut);
+        if (nights > 90) {
+            throw new IllegalArgumentException("Thời gian lưu trú tìm kiếm tối đa là 90 đêm.");
+        }
         Instant now = Instant.now();
         String normalizedType = (roomType != null && !roomType.isBlank() && !"ALL".equalsIgnoreCase(roomType.trim()))
                 ? roomType.trim()
@@ -105,6 +112,9 @@ public class RoomAvailabilityService {
         LocalDate effectiveTo = to != null ? to : effectiveFrom.plusDays(60);
         if (!effectiveTo.isAfter(effectiveFrom)) {
             throw new IllegalArgumentException("Ngày kết thúc lịch phòng phải sau ngày bắt đầu.");
+        }
+        if (ChronoUnit.DAYS.between(effectiveFrom, effectiveTo) > 366) {
+            throw new IllegalArgumentException("Khoảng thời gian xem lịch phòng tối đa là 366 ngày.");
         }
 
         Instant now = Instant.now();

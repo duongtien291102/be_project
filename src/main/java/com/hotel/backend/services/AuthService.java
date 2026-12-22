@@ -8,6 +8,7 @@ import com.hotel.backend.dto.RegisterRequest;
 import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.UserRepository;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
@@ -58,13 +59,22 @@ public class AuthService {
     public AuthResponse login(LoginRequest request) {
         String input = request.getUsernameOrEmail() != null ? request.getUsernameOrEmail().trim() : "";
         String normalizedInputPhone = normalizePhone(input);
+        var phoneCandidates = HotelDomainUtils.phoneLookupCandidates(input);
+        if (normalizedInputPhone != null && !normalizedInputPhone.isBlank()) {
+            phoneCandidates.add(normalizedInputPhone);
+        }
 
         // Tìm kiếm theo username, email, phone hoặc cccd (tránh lỗi 500 nếu dữ liệu cũ bị trùng phone/cccd)
         User user = userRepository.findByUsernameOrEmail(input, input)
-                .or(() -> findUniqueMatch(userRepository.findAllByPhone(input)))
-                .or(() -> (normalizedInputPhone != null && !normalizedInputPhone.isBlank() && !normalizedInputPhone.equals(input))
-                        ? findUniqueMatch(userRepository.findAllByPhone(normalizedInputPhone))
-                        : Optional.empty())
+                .or(() -> {
+                    for (String candidate : phoneCandidates) {
+                        var match = findUniqueMatch(userRepository.findAllByPhone(candidate));
+                        if (match.isPresent()) {
+                            return match;
+                        }
+                    }
+                    return Optional.empty();
+                })
                 .or(() -> findUniqueMatch(userRepository.findAllByCccd(input)))
                 .orElseThrow(() -> new BadCredentialsException(INVALID_CREDENTIALS_MSG));
 
@@ -102,22 +112,40 @@ public class AuthService {
     public AuthResponse register(RegisterRequest request) {
         String username = request.getUsername().trim();
         String email = request.getEmail().trim();
-        String phone = normalizePhone(request.getPhone());
+        HotelDomainUtils.validatePhone(request.getPhone());
+        String phone = HotelDomainUtils.canonicalizePhone(request.getPhone());
         String cccd = request.getCccd() != null ? request.getCccd().trim() : null;
+        String fullName = request.getFullName().trim();
+        HotelDomainUtils.validateTrimmedPassword(request.getPassword(), 8, 100, "Mật khẩu");
+        HotelDomainUtils.validateHumanName(fullName, "Họ và tên");
+        HotelDomainUtils.validateEmailStrict(email);
+
+        String dob = trimOrNull(request.getDob());
+        String gender = trimOrNull(request.getGender());
+        String nationality = trimOrNull(request.getNationality());
+        String address = trimOrNull(request.getAddress());
+        String cccdDate = trimOrNull(request.getCccdDate());
+        String cccdPlace = trimOrNull(request.getCccdPlace());
+        HotelDomainUtils.validateDobAndCccdDate(dob, cccdDate);
+        HotelDomainUtils.validateGender(gender);
+        HotelDomainUtils.validateImagePayload(request.getCccdFront(), 3000000, false, "Ảnh CCCD mặt trước");
+        HotelDomainUtils.validateImagePayload(request.getCccdBack(), 3000000, false, "Ảnh CCCD mặt sau");
+        HotelDomainUtils.validateImagePayload(request.getAvatar(), 500000, true, "Ảnh đại diện");
+
         if (userRepository.existsByUsername(username)) {
             throw new IllegalArgumentException("Tên đăng nhập đã tồn tại trong hệ thống.");
         }
-        if (userRepository.existsByEmail(email)) {
+        if (userRepository.existsByEmailIgnoreCase(email) || userRepository.existsByEmail(email)) {
             throw new IllegalArgumentException("Địa chỉ email đã được đăng ký.");
         }
-        if (phone != null && !phone.isBlank() && userRepository.existsByPhone(phone)) {
+        if (phone != null && !phone.isBlank()
+                && HotelDomainUtils.phoneLookupCandidates(phone).stream().anyMatch(userRepository::existsByPhone)) {
             throw new IllegalArgumentException("Số điện thoại đã được đăng ký bởi tài khoản khác.");
         }
         if (cccd != null && !cccd.isBlank() && userRepository.existsByCccd(cccd)) {
             throw new IllegalArgumentException("Số CCCD đã được đăng ký bởi tài khoản khác.");
         }
 
-        String fullName = request.getFullName().trim();
         String nowStr = LOGIN_TIME_FMT.format(Instant.now());
 
         // Quy định nghiệp vụ: Tài khoản tạo ra bình thường mặc định có quyền ROLE_USER
@@ -128,13 +156,13 @@ public class AuthService {
                 .name(fullName)
                 .email(email)
                 .phone(phone)
-                .dob(request.getDob())
-                .gender(request.getGender())
-                .nationality(request.getNationality())
-                .address(request.getAddress())
+                .dob(dob)
+                .gender(gender)
+                .nationality(nationality)
+                .address(address)
                 .cccd(cccd)
-                .cccdDate(request.getCccdDate())
-                .cccdPlace(request.getCccdPlace())
+                .cccdDate(cccdDate)
+                .cccdPlace(cccdPlace)
                 .cccdFront(request.getCccdFront())
                 .cccdBack(request.getCccdBack())
                 .avatar(request.getAvatar() != null ? request.getAvatar() : fullName.substring(0, 1).toUpperCase())
@@ -186,25 +214,45 @@ public class AuthService {
 
         if (profileUpdate.getFullName() != null && !profileUpdate.getFullName().isBlank()) {
             String fullName = profileUpdate.getFullName().trim();
+            HotelDomainUtils.validateHumanName(fullName, "Họ và tên");
             update.set("fullName", fullName);
             update.set("name", fullName);
         } else if (profileUpdate.getName() != null && !profileUpdate.getName().isBlank()) {
             String name = profileUpdate.getName().trim();
+            HotelDomainUtils.validateHumanName(name, "Tên hiển thị");
             update.set("name", name);
             update.set("fullName", name);
         }
         if (profileUpdate.getPhone() != null) {
-            String nextPhone = normalizePhone(profileUpdate.getPhone());
-            if (!nextPhone.isBlank() && userRepository.findAllByPhone(nextPhone).stream()
-                    .anyMatch(other -> !other.getId().equals(user.getId()))) {
+            HotelDomainUtils.validatePhone(profileUpdate.getPhone());
+            String nextPhone = HotelDomainUtils.canonicalizePhone(profileUpdate.getPhone());
+            if (!nextPhone.isBlank() && HotelDomainUtils.phoneLookupCandidates(nextPhone).stream()
+                    .anyMatch(candidate -> userRepository.findAllByPhone(candidate).stream()
+                            .anyMatch(other -> !other.getId().equals(user.getId())))) {
                 throw new IllegalArgumentException("Số điện thoại đã được sử dụng bởi tài khoản khác.");
             }
             update.set("phone", nextPhone);
         }
-        if (profileUpdate.getDob() != null) update.set("dob", profileUpdate.getDob());
-        if (profileUpdate.getGender() != null) update.set("gender", profileUpdate.getGender());
-        if (profileUpdate.getNationality() != null) update.set("nationality", profileUpdate.getNationality());
-        if (profileUpdate.getAddress() != null) update.set("address", profileUpdate.getAddress());
+        String effectiveDobForCheck = profileUpdate.getDob() != null
+                ? profileUpdate.getDob().trim()
+                : user.getDob();
+        String effectiveCccdDateForCheck = profileUpdate.getCccdDate() != null
+                ? profileUpdate.getCccdDate().trim()
+                : user.getCccdDate();
+        if (profileUpdate.getDob() != null || profileUpdate.getCccdDate() != null) {
+            HotelDomainUtils.validateDobAndCccdDate(
+                    profileUpdate.getDob() != null ? effectiveDobForCheck : effectiveDobForCheck,
+                    profileUpdate.getCccdDate() != null ? effectiveCccdDateForCheck : null
+            );
+        }
+        if (profileUpdate.getDob() != null) update.set("dob", profileUpdate.getDob().trim());
+        if (profileUpdate.getGender() != null) {
+            String nextGender = profileUpdate.getGender().trim();
+            HotelDomainUtils.validateGender(nextGender);
+            update.set("gender", nextGender);
+        }
+        if (profileUpdate.getNationality() != null) update.set("nationality", profileUpdate.getNationality().trim());
+        if (profileUpdate.getAddress() != null) update.set("address", profileUpdate.getAddress().trim());
         if (profileUpdate.getCccd() != null) {
             String nextCccd = profileUpdate.getCccd().trim();
             if (!nextCccd.isBlank() && userRepository.findAllByCccd(nextCccd).stream()
@@ -213,11 +261,20 @@ public class AuthService {
             }
             update.set("cccd", nextCccd);
         }
-        if (profileUpdate.getCccdDate() != null) update.set("cccdDate", profileUpdate.getCccdDate());
-        if (profileUpdate.getCccdPlace() != null) update.set("cccdPlace", profileUpdate.getCccdPlace());
-        if (profileUpdate.getCccdFront() != null) update.set("cccdFront", profileUpdate.getCccdFront());
-        if (profileUpdate.getCccdBack() != null) update.set("cccdBack", profileUpdate.getCccdBack());
-        if (profileUpdate.getAvatar() != null) update.set("avatar", profileUpdate.getAvatar());
+        if (profileUpdate.getCccdDate() != null) update.set("cccdDate", profileUpdate.getCccdDate().trim());
+        if (profileUpdate.getCccdPlace() != null) update.set("cccdPlace", profileUpdate.getCccdPlace().trim());
+        if (profileUpdate.getCccdFront() != null) {
+            HotelDomainUtils.validateImagePayload(profileUpdate.getCccdFront(), 3000000, false, "Ảnh CCCD mặt trước");
+            update.set("cccdFront", profileUpdate.getCccdFront().trim());
+        }
+        if (profileUpdate.getCccdBack() != null) {
+            HotelDomainUtils.validateImagePayload(profileUpdate.getCccdBack(), 3000000, false, "Ảnh CCCD mặt sau");
+            update.set("cccdBack", profileUpdate.getCccdBack().trim());
+        }
+        if (profileUpdate.getAvatar() != null) {
+            HotelDomainUtils.validateImagePayload(profileUpdate.getAvatar(), 500000, true, "Ảnh đại diện");
+            update.set("avatar", profileUpdate.getAvatar().trim());
+        }
 
         update.set("profileVersion", currentVersion + 1L);
         update.set("updatedAt", Instant.now());
@@ -256,6 +313,10 @@ public class AuthService {
             log.warn("Non-fatal CRM sync failure on profile update for user {}: {}", saved.getUsername(), ex.getMessage());
         }
         return buildAuthResponse(saved, null);
+    }
+
+    private String trimOrNull(String value) {
+        return value == null ? null : value.trim();
     }
 
     private AuthResponse buildAuthResponse(User user, String token) {

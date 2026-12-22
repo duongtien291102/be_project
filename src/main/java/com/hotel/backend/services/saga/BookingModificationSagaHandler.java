@@ -124,6 +124,14 @@ public class BookingModificationSagaHandler {
         if (status == null || status.isBlank()) {
             throw new IllegalArgumentException("Trạng thái đích không được để trống.");
         }
+        java.util.Set<String> validStatuses = java.util.Set.of(
+                "Đang giữ chỗ", "Chờ xác nhận thanh toán", "Chờ check-in", "Đã check-in",
+                "Đã hoàn thành", "Đã hủy", "Hết hạn giữ chỗ", "Không đến"
+        );
+        if (!validStatuses.contains(status.trim())) {
+            throw new IllegalArgumentException("Trạng thái đơn đặt phòng không hợp lệ: " + status);
+        }
+        status = status.trim();
         if ("Đã hủy".equals(currentStatus)
                 || "Hết hạn giữ chỗ".equals(currentStatus)
                 || "Đã hoàn thành".equals(currentStatus)

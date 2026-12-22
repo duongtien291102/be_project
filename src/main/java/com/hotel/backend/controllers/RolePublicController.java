@@ -7,6 +7,7 @@ import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.services.AuditLogService;
 import com.hotel.backend.services.RealtimeNotificationService;
 import com.hotel.backend.utils.HotelDomainUtils;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -53,10 +54,20 @@ public class RolePublicController {
     @PutMapping("/roles/{id}")
     public ResponseEntity<ApiResponse<Role>> updateRole(
             @PathVariable String id,
-            @RequestBody Role role) {
+            @Valid @RequestBody Role role) {
         String canonicalId = HotelDomainUtils.normalizeRoleId(id);
-        if (canonicalId.isEmpty()) {
-            throw new IllegalArgumentException("Mã vai trò không hợp lệ.");
+        if (canonicalId.isEmpty() || canonicalId.length() > 64) {
+            throw new IllegalArgumentException("Mã vai trò không hợp lệ (tối đa 64 ký tự).");
+        }
+        if (role.getPermissions() != null) {
+            for (Map.Entry<String, Boolean> entry : role.getPermissions().entrySet()) {
+                if (entry.getKey() == null || !entry.getKey().matches("^[a-z][a-z0-9_]{1,63}$")) {
+                    throw new IllegalArgumentException("Khóa quyền không hợp lệ.");
+                }
+                if (entry.getValue() == null) {
+                    throw new IllegalArgumentException("Giá trị quyền không được để trống.");
+                }
+            }
         }
         if ("ROLE_SYSADMIN".equals(canonicalId) && role.getPermissions() != null) {
             role.getPermissions().put("config_permissions", true);

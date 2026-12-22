@@ -133,7 +133,10 @@ public class CustomerCrmService {
         if (digits.isEmpty()) {
             return "";
         }
-        if (digits.startsWith("84") && digits.length() >= 11) {
+        if (digits.startsWith("840") && digits.length() == 12) {
+            return digits.substring(2);
+        }
+        if (digits.startsWith("84") && digits.length() == 11) {
             return "0" + digits.substring(2);
         }
         return digits;
@@ -787,7 +790,11 @@ public class CustomerCrmService {
             crmChanged = true;
         }
         if (req.getTaxCode() != null) {
-            cp.setTaxCode(trimToNull(req.getTaxCode()));
+            String trimmedTax = trimToNull(req.getTaxCode());
+            if (trimmedTax != null && !trimmedTax.matches("^\\d{10}(?:-\\d{3})?$")) {
+                throw new IllegalArgumentException("Mã số thuế không hợp lệ (gồm 10 chữ số hoặc định dạng 10-3 chữ số).");
+            }
+            cp.setTaxCode(trimmedTax);
             crmChanged = true;
         }
         if (req.getPreferences() != null) {
@@ -805,10 +812,14 @@ public class CustomerCrmService {
         }
 
         if (touchesFlagFields) {
+            String nextFlagReason = req.getFlagReason() != null ? trimToNull(req.getFlagReason()) : cp.getFlagReason();
             if (req.getFlagStatus() != null) {
                 String flag = req.getFlagStatus().trim().toUpperCase(Locale.ROOT);
                 if (!VALID_FLAGS.contains(flag)) {
                     throw new IllegalArgumentException("Cờ trạng thái chăm sóc không hợp lệ: " + req.getFlagStatus());
+                }
+                if (!FLAG_NORMAL.equals(flag) && nextFlagReason == null) {
+                    throw new IllegalArgumentException("Vui lòng nhập lý do khi gắn cờ chăm sóc hoặc cảnh báo khách hàng.");
                 }
                 cp.setFlagStatus(flag);
                 if (FLAG_NORMAL.equals(flag) && req.getFlagReason() == null) {
@@ -836,8 +847,12 @@ public class CustomerCrmService {
                 tierChangeDetail = "Đặt lại hạng khách " + safeName(cp) + " về chế độ tự động theo lịch sử thanh toán";
             } else {
                 String nextTier = normalizeTier(req.getTierOverride());
+                String nextReason = trimToNull(req.getTierOverrideReason());
+                if (nextReason == null) {
+                    throw new IllegalArgumentException("Vui lòng nhập lý do khi điều chỉnh hạng thành viên thủ công.");
+                }
                 cp.setTierOverride(nextTier);
-                cp.setTierOverrideReason(trimToNull(req.getTierOverrideReason()));
+                cp.setTierOverrideReason(nextReason);
                 cp.setTierOverrideBy(actorLabel);
                 cp.setTierOverrideAt(Instant.now());
                 tierChanged = !Objects.equals(previousOverride, nextTier);
@@ -877,7 +892,7 @@ public class CustomerCrmService {
                 ? req.getCategory().trim().toUpperCase(Locale.ROOT)
                 : "CARE";
         if (!VALID_NOTE_CATEGORIES.contains(category)) {
-            category = "CARE";
+            throw new IllegalArgumentException("Loại ghi chú CSKH không hợp lệ (chấp nhận: PREFERENCE, CARE, COMPLAINT, ALERT).");
         }
         String authorRole = resolvePrimaryRole(actor);
         CustomerNote note = CustomerNote.builder()

@@ -82,8 +82,25 @@ public class StaffManagementService {
         if (mappedRole.isEmpty()) {
             throw new IllegalArgumentException("Vai trò nhân viên không hợp lệ.");
         }
+        if ("ROLE_USER".equals(mappedRole)) {
+            throw new IllegalArgumentException("Không thể gán vai trò khách hàng cho tài khoản nhân sự.");
+        }
+        if (!roleRepository.existsById(mappedRole)) {
+            throw new IllegalArgumentException("Vai trò không tồn tại trong hệ thống.");
+        }
         if (("ROLE_SYSADMIN".equals(mappedRole) || "ROLE_ADMIN".equals(mappedRole)) && !callerIsSysAdmin) {
             throw new AccessDeniedException("Chỉ tài khoản SysAdmin mới được phép gán vai trò ROLE_SYSADMIN hoặc ROLE_ADMIN.");
+        }
+        HotelDomainUtils.validateHumanName(staffReq.getName(), "Họ và tên nhân viên");
+        HotelDomainUtils.validateHumanName(staffReq.getFullName(), "Họ và tên đầy đủ");
+        HotelDomainUtils.validateEmailStrict(staffReq.getEmail());
+        HotelDomainUtils.validatePhone(staffReq.getPhone());
+        HotelDomainUtils.validateTrimmedPassword(staffReq.getPassword(), 8, 100, "Mật khẩu");
+        if (!HotelDomainUtils.isBlank(staffReq.getStatus())) {
+            String normalizedStatus = staffReq.getStatus().trim().toLowerCase();
+            if (!"active".equals(normalizedStatus) && !"locked".equals(normalizedStatus)) {
+                throw new IllegalArgumentException("Trạng thái nhân sự không hợp lệ (chấp nhận: active hoặc locked).");
+            }
         }
 
         if (!HotelDomainUtils.isBlank(staffReq.getId())) {
@@ -181,13 +198,27 @@ public class StaffManagementService {
                 ? staffReq.getFullName().trim() : resolvedName);
 
         if (!HotelDomainUtils.isBlank(staffReq.getUsername())) {
-            existing.setUsername(staffReq.getUsername().trim());
+            String nextUsername = staffReq.getUsername().trim();
+            if (!nextUsername.equals(existing.getUsername())
+                    && userRepository.findByUsername(nextUsername)
+                    .filter(other -> !other.getId().equals(existing.getId()))
+                    .isPresent()) {
+                throw new IllegalArgumentException("Tên đăng nhập nhân viên đã tồn tại trong hệ thống.");
+            }
+            existing.setUsername(nextUsername);
         }
         if (!HotelDomainUtils.isBlank(staffReq.getEmail())) {
-            existing.setEmail(staffReq.getEmail().trim());
+            String nextEmail = staffReq.getEmail().trim();
+            if (!nextEmail.equalsIgnoreCase(existing.getEmail())
+                    && userRepository.findByEmailIgnoreCase(nextEmail)
+                    .filter(other -> !other.getId().equals(existing.getId()))
+                    .isPresent()) {
+                throw new IllegalArgumentException("Email nhân viên đã tồn tại trong hệ thống.");
+            }
+            existing.setEmail(nextEmail);
         }
         if (staffReq.getPhone() != null) {
-            existing.setPhone(staffReq.getPhone().trim());
+            existing.setPhone(HotelDomainUtils.canonicalizePhone(staffReq.getPhone()));
         }
 
         String previousRoleId = HotelDomainUtils.normalizeRoleId(existing.getRoleId());
@@ -253,7 +284,9 @@ public class StaffManagementService {
         if (userRepository.existsByUsername(username)) {
             throw new IllegalArgumentException("Tên đăng nhập nhân viên đã tồn tại trong hệ thống.");
         }
-        if (!HotelDomainUtils.isBlank(staffReq.getEmail()) && userRepository.existsByEmail(staffReq.getEmail().trim())) {
+        if (!HotelDomainUtils.isBlank(staffReq.getEmail())
+                && (userRepository.existsByEmailIgnoreCase(staffReq.getEmail().trim())
+                || userRepository.existsByEmail(staffReq.getEmail().trim()))) {
             throw new IllegalArgumentException("Email nhân viên đã tồn tại trong hệ thống.");
         }
 
@@ -272,13 +305,13 @@ public class StaffManagementService {
                 .name(resolvedName)
                 .fullName(!HotelDomainUtils.isBlank(staffReq.getFullName()) ? staffReq.getFullName().trim() : resolvedName)
                 .email(staffReq.getEmail() != null ? staffReq.getEmail().trim() : null)
-                .phone(staffReq.getPhone() != null ? staffReq.getPhone().trim() : null)
+                .phone(HotelDomainUtils.canonicalizePhone(staffReq.getPhone()))
                 .roleId(mappedRole)
                 .roleName(resolvedRoleName)
                 .roles(Set.of(mappedRole))
                 .status(isActive ? "active" : "locked")
                 .active(isActive)
-                .lastLogin(staffReq.getLastLogin() != null ? staffReq.getLastLogin() : "Chưa đăng nhập")
+                .lastLogin("Chưa đăng nhập")
                 .createdAt(Instant.now())
                 .updatedAt(Instant.now())
                 .build();

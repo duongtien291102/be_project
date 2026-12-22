@@ -60,17 +60,25 @@ public class PaymentSagaService {
                 ? booking.getDepositAmount()
                 : totalAmount;
         double rawAmount;
-        if (txInput != null && txInput.getAmount() != null && txInput.getAmount() > 0) {
-            if (txInput.getAmount() + 1.0 < expectedDeposit) {
-                throw new IllegalArgumentException(
-                        "Số tiền thanh toán (" + Math.round(txInput.getAmount()) + "đ) thấp hơn tiền cọc yêu cầu (" + Math.round(expectedDeposit) + "đ).");
+        if (txInput != null && txInput.getAmount() != null) {
+            HotelDomainUtils.validateFiniteAmount(txInput.getAmount(), 0.0, 10_000_000_000.0, "Số tiền thanh toán");
+            if (txInput.getAmount() > 0) {
+                if (txInput.getAmount() + 1.0 < expectedDeposit) {
+                    throw new IllegalArgumentException(
+                            "Số tiền thanh toán (" + Math.round(txInput.getAmount()) + "đ) thấp hơn tiền cọc yêu cầu (" + Math.round(expectedDeposit) + "đ).");
+                }
+                rawAmount = txInput.getAmount();
+            } else {
+                rawAmount = expectedDeposit;
             }
-            rawAmount = txInput.getAmount();
         } else {
             rawAmount = expectedDeposit;
         }
         double clampedAmount = Math.min(Math.max(expectedDeposit, rawAmount), totalAmount);
 
+        if (txInput != null && txInput.getCustomerName() != null && txInput.getCustomerName().trim().length() > 120) {
+            throw new IllegalArgumentException("Tên khách hàng trên giao dịch không được vượt quá 120 ký tự.");
+        }
         String customerName = (txInput != null && txInput.getCustomerName() != null && !txInput.getCustomerName().isBlank())
                 ? txInput.getCustomerName().trim()
                 : booking.getCustomerName();
@@ -84,6 +92,9 @@ public class PaymentSagaService {
             }
         }
 
+        if (txInput != null && txInput.getType() != null && txInput.getType().trim().length() > 200) {
+            throw new IllegalArgumentException("Nội dung giao dịch không được vượt quá 200 ký tự.");
+        }
         String txType = (txInput != null && txInput.getType() != null && !txInput.getType().isBlank())
                 ? txInput.getType().trim()
                 : "Đặt cọc giữ phòng VietQR";
@@ -94,6 +105,12 @@ public class PaymentSagaService {
                 : nowZoned.format(TX_DATE_FORMATTER);
         Integer txYear = (txInput != null && txInput.getYear() != null) ? txInput.getYear() : nowZoned.getYear();
         Integer txMonth = (txInput != null && txInput.getMonth() != null) ? txInput.getMonth() : nowZoned.getMonthValue();
+        if (txYear < 1900 || txYear > 2200) {
+            throw new IllegalArgumentException("Năm giao dịch không hợp lệ.");
+        }
+        if (txMonth < 1 || txMonth > 12) {
+            throw new IllegalArgumentException("Tháng giao dịch phải từ 1 đến 12.");
+        }
 
         String txId = (txInput != null && txInput.getId() != null && !txInput.getId().isBlank()
                 && !transactionRepository.existsById(txInput.getId()))

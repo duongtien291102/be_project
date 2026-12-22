@@ -83,9 +83,13 @@ public class BookingCancellationSagaHandler {
                 if (HotelDomainUtils.isBlank(request.getOverrideReason())) {
                     throw new IllegalArgumentException("Vui lòng nhập lý do miễn/điều chỉnh phí hủy đơn.");
                 }
-                penalty = Boolean.TRUE.equals(request.getWaiveFee())
-                        ? 0.0
-                        : Math.min(paidAmount, Math.max(0.0, request.getOverrideFeeAmount()));
+                if (Boolean.TRUE.equals(request.getWaiveFee())) {
+                    penalty = 0.0;
+                } else {
+                    HotelDomainUtils.validateFiniteAmount(
+                            request.getOverrideFeeAmount(), 0.0, paidAmount, "Phí hủy điều chỉnh");
+                    penalty = request.getOverrideFeeAmount();
+                }
                 overrideApplied = true;
                 overrideReason = request.getOverrideReason().trim();
             }
@@ -95,6 +99,13 @@ public class BookingCancellationSagaHandler {
         String resolution = request != null && !HotelDomainUtils.isBlank(request.getResolution())
                 ? request.getResolution().trim().toUpperCase()
                 : "REFUND";
+        if (!"REFUND".equals(resolution) && !"KEEP_CREDIT".equals(resolution)) {
+            throw new IllegalArgumentException("Phương thức xử lý tiền hủy không hợp lệ (chấp nhận: REFUND hoặc KEEP_CREDIT).");
+        }
+        if (request != null && "REFUND".equals(resolution)) {
+            HotelDomainUtils.validateBankDetails(
+                    request.getBankName(), request.getBankAccountNo(), request.getBankAccountName(), false);
+        }
         String cancelReason = request != null && !HotelDomainUtils.isBlank(request.getReason())
                 ? request.getReason().trim()
                 : "Hủy đơn đặt phòng theo chính sách " + preview.getPolicyCode();

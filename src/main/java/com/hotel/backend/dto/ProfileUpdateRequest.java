@@ -1,6 +1,7 @@
 package com.hotel.backend.dto;
 
 import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.PositiveOrZero;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 
@@ -13,10 +14,10 @@ public class ProfileUpdateRequest {
     @Size(max = 100, message = "Tên hiển thị không được vượt quá 100 ký tự")
     private String name;
 
-    @Size(max = 30, message = "Số điện thoại không được vượt quá 30 ký tự")
+    @Size(max = 20, message = "Số điện thoại không hợp lệ")
     @Pattern(
-            regexp = "^\\s*(?:\\+?[\\s(]*(?:\\d[\\s\\-().]*){7,14}\\d)?\\s*$",
-            message = "Số điện thoại không hợp lệ (gồm 8–15 chữ số, hỗ trợ định dạng nội địa và quốc tế)"
+            regexp = "^\\s*(?:(?:\\+84\\s+)?0[0-9]{9}|\\+(?!84\\b)[1-9][0-9]{0,3}\\s+[0-9]{10})?\\s*$",
+            message = "Số điện thoại phải gồm mã quốc gia (VD: +84, +1) và đúng 10 chữ số (VD: +84 0987612345)"
     )
     private String phone;
 
@@ -54,5 +55,6 @@ public class ProfileUpdateRequest {
     @Size(max = 500000, message = "Ảnh đại diện vượt quá dung lượng cho phép")
     private String avatar;
 
+    @PositiveOrZero(message = "Phiên bản hồ sơ không hợp lệ")
     private Long profileVersion;
 }

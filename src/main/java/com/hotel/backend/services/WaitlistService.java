@@ -6,6 +6,7 @@ import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.repositories.WaitlistRepository;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.access.AccessDeniedException;
@@ -50,6 +51,10 @@ public class WaitlistService {
         } catch (DateTimeParseException | NullPointerException ex) {
             throw new IllegalArgumentException("Định dạng ngày nhận/trả phòng không hợp lệ (YYYY-MM-DD).");
         }
+        if (checkInDate.isBefore(LocalDate.now(RoomAvailabilityService.HOTEL_ZONE))) {
+            throw new IllegalArgumentException("Ngày nhận phòng trong danh sách chờ không được ở trong quá khứ.");
+        }
+        HotelDomainUtils.validateBookingHorizon(checkInDate);
         if (!checkOutDate.isAfter(checkInDate)) {
             throw new IllegalArgumentException("Ngày trả phòng phải sau ngày nhận phòng ít nhất 1 đêm.");
         }
@@ -104,6 +109,11 @@ public class WaitlistService {
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy đăng ký danh sách chờ."));
         if (principal == null || !principal.getId().equals(entry.getUserId())) {
             throw new AccessDeniedException("Bạn không có quyền hủy đăng ký danh sách chờ của người khác.");
+        }
+        if ("CANCELLED".equals(entry.getStatus())
+                || "CONVERTED".equals(entry.getStatus())
+                || "EXPIRED".equals(entry.getStatus())) {
+            throw new IllegalStateException("Đăng ký danh sách chờ đang ở trạng thái kết thúc, không thể hủy lại.");
         }
         entry.setStatus("CANCELLED");
         entry.setPriorityExpiresAt(null);

@@ -4,6 +4,7 @@ import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.ApiResponse;
 import com.hotel.backend.dto.CancelBookingRequest;
 import com.hotel.backend.dto.CancellationPreviewDto;
+import com.hotel.backend.dto.LateArrivalNoteRequest;
 import com.hotel.backend.dto.NoShowRequest;
 import com.hotel.backend.dto.RescheduleBookingRequest;
 import com.hotel.backend.models.Booking;
@@ -14,6 +15,7 @@ import com.hotel.backend.services.AuditLogService;
 import com.hotel.backend.services.CancellationPolicyService;
 import com.hotel.backend.services.saga.BookingSagaOrchestrator;
 import com.hotel.backend.utils.HotelDomainUtils;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
@@ -22,7 +24,6 @@ import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.Instant;
-import java.util.Map;
 
 @RestController
 @RequestMapping("/api/public/bookings")
@@ -55,7 +56,7 @@ public class BookingLifecycleController {
     @PostMapping("/{id}/cancel")
     public ResponseEntity<ApiResponse<Booking>> cancelWithPolicy(
             @PathVariable String id,
-            @RequestBody(required = false) CancelBookingRequest request,
+            @Valid @RequestBody(required = false) CancelBookingRequest request,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         Booking booking = bookingRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy đơn đặt phòng: " + id));
@@ -86,7 +87,7 @@ public class BookingLifecycleController {
     @PutMapping("/{id}/reschedule")
     public ResponseEntity<ApiResponse<Booking>> rescheduleBooking(
             @PathVariable String id,
-            @RequestBody RescheduleBookingRequest request,
+            @Valid @RequestBody RescheduleBookingRequest request,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         Booking booking = bookingRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy đơn đặt phòng: " + id));
@@ -117,7 +118,7 @@ public class BookingLifecycleController {
     @PostMapping("/{id}/no-show")
     public ResponseEntity<ApiResponse<Booking>> markNoShow(
             @PathVariable String id,
-            @RequestBody(required = false) NoShowRequest request,
+            @Valid @RequestBody(required = false) NoShowRequest request,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         Booking updated = bookingSagaOrchestrator.markNoShowSaga(id, request, currentUser);
         auditLogService.log(
@@ -151,7 +152,7 @@ public class BookingLifecycleController {
     @PutMapping("/{id}/late-arrival")
     public ResponseEntity<ApiResponse<Booking>> updateLateArrivalNote(
             @PathVariable String id,
-            @RequestBody Map<String, String> body,
+            @Valid @RequestBody LateArrivalNoteRequest body,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         Booking booking = bookingRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy đơn đặt phòng: " + id));
@@ -162,7 +163,9 @@ public class BookingLifecycleController {
         if (!"Chờ check-in".equals(booking.getStatus())) {
             throw new IllegalStateException("Chỉ có thể ghi chú đến muộn cho đơn ở trạng thái 'Chờ check-in'.");
         }
-        String note = body != null ? body.get("lateArrivalNote") : null;
+        String note = body != null
+                ? (body.getLateArrivalNote() != null ? body.getLateArrivalNote() : body.getNote())
+                : null;
         booking.setLateArrivalNote(note != null && !note.isBlank() ? note.trim() : null);
         Booking saved = bookingRepository.save(booking);
         return ResponseEntity.ok(ApiResponse.ok("Đã cập nhật ghi chú đến muộn", saved));

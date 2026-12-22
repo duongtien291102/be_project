@@ -5,6 +5,7 @@ import com.hotel.backend.dto.ApiResponse;
 import com.hotel.backend.dto.RefundActionRequest;
 import com.hotel.backend.models.RefundRequest;
 import com.hotel.backend.services.RefundManagementService;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -32,7 +33,7 @@ public class RefundPublicController {
     @PutMapping("/{id}/approve")
     public ResponseEntity<ApiResponse<RefundRequest>> approveRefund(
             @PathVariable String id,
-            @RequestBody(required = false) RefundActionRequest request,
+            @Valid @RequestBody(required = false) RefundActionRequest request,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         RefundRequest saved = refundManagementService.approveRefund(id, request, currentUser);
         return ResponseEntity.ok(ApiResponse.ok("Đã duyệt yêu cầu hoàn tiền", saved));
@@ -42,7 +43,7 @@ public class RefundPublicController {
     @PutMapping("/{id}/complete")
     public ResponseEntity<ApiResponse<RefundRequest>> completeRefund(
             @PathVariable String id,
-            @RequestBody(required = false) RefundActionRequest request,
+            @Valid @RequestBody(required = false) RefundActionRequest request,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         RefundRequest saved = refundManagementService.completeRefund(id, request, currentUser);
         return ResponseEntity.ok(ApiResponse.ok("Đã xác nhận chi hoàn tiền thành công", saved));
@@ -52,7 +53,7 @@ public class RefundPublicController {
     @PutMapping("/{id}/reject")
     public ResponseEntity<ApiResponse<RefundRequest>> rejectRefund(
             @PathVariable String id,
-            @RequestBody(required = false) RefundActionRequest request,
+            @Valid @RequestBody(required = false) RefundActionRequest request,
             @AuthenticationPrincipal UserPrincipal currentUser) {
         RefundRequest saved = refundManagementService.rejectRefund(id, request, currentUser);
         return ResponseEntity.ok(ApiResponse.ok("Đã từ chối yêu cầu hoàn tiền", saved));

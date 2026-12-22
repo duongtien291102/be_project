@@ -1,5 +1,6 @@
 package com.hotel.backend.controllers;
 
+import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.ApiResponse;
 import com.hotel.backend.dto.GrantRoleRequest;
 import com.hotel.backend.dto.UpdateRolePermissionsRequest;
@@ -12,6 +13,7 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.LinkedHashMap;
@@ -98,8 +100,10 @@ public class AdminController {
      */
     @PreAuthorize("hasAnyRole('SYSADMIN', 'ADMIN')")
     @PatchMapping("/users/{userId}/toggle-status")
-    public ResponseEntity<ApiResponse<UserSummaryDto>> toggleUserStatus(@PathVariable String userId) {
-        UserSummaryDto updated = adminService.toggleUserActive(userId);
+    public ResponseEntity<ApiResponse<UserSummaryDto>> toggleUserStatus(
+            @PathVariable String userId,
+            @AuthenticationPrincipal UserPrincipal currentUser) {
+        UserSummaryDto updated = adminService.toggleUserActive(userId, currentUser != null ? currentUser.getId() : null);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("id", updated.getId() != null ? updated.getId() : userId);
         payload.put("name", updated.getFullName() != null ? updated.getFullName() : updated.getUsername());

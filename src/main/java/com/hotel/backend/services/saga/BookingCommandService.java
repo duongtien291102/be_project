@@ -6,6 +6,7 @@ import com.hotel.backend.models.Room;
 import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.services.CustomerCrmService;
 import com.hotel.backend.services.RoomAvailabilityService;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -46,6 +47,13 @@ public class BookingCommandService {
             "Lotus Spa VIP", 450_000.0
     );
 
+    private static final java.util.Set<String> ALLOWED_INITIAL_STAFF_STATUSES = java.util.Set.of(
+            "Đang giữ chỗ", "Chờ xác nhận thanh toán", "Chờ check-in", "Đã check-in"
+    );
+    private static final java.util.Set<String> ALLOWED_CANCELLATION_POLICIES = java.util.Set.of(
+            "FLEXIBLE_72H", "NON_REFUNDABLE"
+    );
+
     private final BookingRepository bookingRepository;
 
     public LocalDate[] validateAndParseDates(Booking request, boolean isStaff) {
@@ -72,6 +80,7 @@ public class BookingCommandService {
         if (!isStaff && checkInDate.isBefore(LocalDate.now(RoomAvailabilityService.HOTEL_ZONE))) {
             throw new IllegalArgumentException("Ngày nhận phòng không được ở trong quá khứ.");
         }
+        HotelDomainUtils.validateBookingHorizon(checkInDate);
 
         return new LocalDate[]{checkInDate, checkOutDate};
     }
@@ -87,6 +96,9 @@ public class BookingCommandService {
         if (room != null && room.getMaxGuests() != null && guestCount > room.getMaxGuests()) {
             throw new IllegalArgumentException(
                     "Số lượng khách (" + guestCount + ") vượt quá sức chứa tối đa của phòng (" + room.getMaxGuests() + " khách).");
+        }
+        if ((room == null || room.getMaxGuests() == null) && guestCount > 50) {
+            throw new IllegalArgumentException("Số lượng khách không được vượt quá 50 người.");
         }
     }
 
@@ -262,6 +274,33 @@ public class BookingCommandService {
             CustomerCrmService.LoyaltyPricingInfo loyaltyInfo) {
         LocalDate[] dates = validateAndParseDates(request, isStaff);
         validateGuestCount(request, room);
+        HotelDomainUtils.validateHumanName(request.getCustomerName(), "Tên khách hàng");
+        HotelDomainUtils.validatePhone(request.getPhone());
+        if (request.getPhone() != null && !request.getPhone().isBlank()) {
+            request.setPhone(HotelDomainUtils.canonicalizePhone(request.getPhone()));
+        }
+        HotelDomainUtils.validateDobAndCccdDate(request.getDob(), request.getCccdDate());
+        HotelDomainUtils.validateImagePayload(request.getCccdFront(), 3000000, false, "Ảnh CCCD mặt trước");
+        HotelDomainUtils.validateImagePayload(request.getCccdBack(), 3000000, false, "Ảnh CCCD mặt sau");
+        HotelDomainUtils.validateFiniteAmount(request.getMinibar(), 0.0, 1_000_000_000.0, "Phí minibar");
+        HotelDomainUtils.validateFiniteAmount(request.getDepositAmount(), 0.0, 10_000_000_000.0, "Tiền cọc");
+        HotelDomainUtils.validateFiniteAmount(request.getPaidAmount(), 0.0, 10_000_000_000.0, "Số tiền đã thanh toán");
+        if (request.getAddons() != null) {
+            for (String addon : request.getAddons()) {
+                if (addon == null || addon.isBlank()) {
+                    throw new IllegalArgumentException("Tên dịch vụ đi kèm không được để trống.");
+                }
+            }
+        }
+        if (!HotelDomainUtils.isBlank(request.getCancellationPolicyCode())) {
+            String normalizedPolicy = request.getCancellationPolicyCode().trim().toUpperCase(Locale.ROOT);
+            if (!ALLOWED_CANCELLATION_POLICIES.contains(normalizedPolicy)) {
+                throw new IllegalArgumentException("Chính sách hủy phòng không hợp lệ: " + request.getCancellationPolicyCode());
+            }
+            request.setCancellationPolicyCode(normalizedPolicy);
+        } else {
+            request.setCancellationPolicyCode("FLEXIBLE_72H");
+        }
 
         CustomerCrmService.LoyaltyPricingInfo resolvedLoyalty = loyaltyInfo != null
                 ? loyaltyInfo
@@ -288,32 +327,22 @@ public class BookingCommandService {
         request.setSagaId(sagaId);
         request.setIdempotencyKey((idempotencyKey != null && !idempotencyKey.isBlank()) ? idempotencyKey.trim() : null);
 
-        if (request.getCancellationPolicyCode() == null || request.getCancellationPolicyCode().isBlank()) {
-            request.setCancellationPolicyCode("FLEXIBLE_72H");
-        }
-        if (request.getRescheduleCount() == null) {
-            request.setRescheduleCount(0);
-        }
-        if (request.getCancellationFee() == null) {
-            request.setCancellationFee(0.0);
-        }
-        if (request.getRefundAmount() == null) {
-            request.setRefundAmount(0.0);
-        }
-        if (request.getRefundStatus() == null || request.getRefundStatus().isBlank()) {
-            request.setRefundStatus("NONE");
-        }
-        if (request.getCreditBalance() == null) {
-            request.setCreditBalance(0.0);
-        }
+        // Always reset server-owned lifecycle fields on new booking creation to prevent overposting
+        request.setHoldExtensionCount(0);
+        request.setCancelReason(null);
+        request.setCancelledAt(null);
+        request.setRescheduleCount(0);
+        request.setPreviousCheckIn(null);
+        request.setPreviousCheckOut(null);
+        request.setCancellationFee(0.0);
+        request.setRefundAmount(0.0);
+        request.setRefundStatus("NONE");
+        request.setCreditBalance(0.0);
+        request.setNoShowAt(null);
 
         Instant now = Instant.now();
-        if (request.getCreatedAtInstant() == null) {
-            request.setCreatedAtInstant(now);
-        }
-        if (request.getCreatedAt() == null || request.getCreatedAt().isBlank()) {
-            request.setCreatedAt(now.atZone(RoomAvailabilityService.HOTEL_ZONE).format(CREATED_AT_FORMATTER));
-        }
+        request.setCreatedAtInstant(now);
+        request.setCreatedAt(now.atZone(RoomAvailabilityService.HOTEL_ZONE).format(CREATED_AT_FORMATTER));
 
         if (!isStaff) {
             if (currentUser != null) {
@@ -344,6 +373,9 @@ public class BookingCommandService {
             String effectiveStatus = (request.getStatus() == null || request.getStatus().isBlank())
                     ? "Chờ check-in"
                     : request.getStatus().trim();
+            if (!ALLOWED_INITIAL_STAFF_STATUSES.contains(effectiveStatus)) {
+                throw new IllegalArgumentException("Trạng thái khởi tạo đơn đặt phòng không hợp lệ: " + effectiveStatus);
+            }
             request.setStatus(effectiveStatus);
             request.setHoldExpiresAt(null);
             if (clampedPaid <= 0.0
