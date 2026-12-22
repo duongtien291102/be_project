@@ -8,6 +8,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
+import org.springframework.data.annotation.Transient;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
@@ -75,7 +76,7 @@ public class Booking {
     @PositiveOrZero(message = "Số tiền còn lại không được âm")
     private Double remainingAmount;
 
-    private String status; // "Đang giữ chỗ", "Chờ xác nhận thanh toán", "Chờ check-in", "Đã check-in", "Đã hoàn thành", "Đã hủy", "Hết hạn giữ chỗ"
+    private String status; // "Đang giữ chỗ", "Chờ xác nhận thanh toán", "Chờ check-in", "Đã check-in", "Đã hoàn thành", "Đã hủy", "Hết hạn giữ chỗ", "Không đến"
     private String createdAt;
     private Instant createdAtInstant;
 
@@ -87,4 +88,50 @@ public class Booking {
     private String cancelReason;
     private Instant cancelledAt;
     private Integer guestCount;
+
+    // Lifecycle: cancellation, reschedule, no-show & refund snapshot fields
+    @Builder.Default
+    private String cancellationPolicyCode = "FLEXIBLE_72H";
+    private String lateArrivalNote;
+    @Builder.Default
+    private Integer rescheduleCount = 0;
+    private String previousCheckIn;
+    private String previousCheckOut;
+    @Builder.Default
+    private Double cancellationFee = 0.0;
+    @Builder.Default
+    private Double refundAmount = 0.0;
+    @Builder.Default
+    private String refundStatus = "NONE"; // "NONE", "PENDING_APPROVAL", "APPROVED", "COMPLETED", "REJECTED", "CREDIT_HELD"
+    @Builder.Default
+    private Double creditBalance = 0.0;
+    private Instant noShowAt;
+
+    // Loyalty discount snapshot applied server-side when creating the booking
+    private String appliedLoyaltyTier;
+    @Builder.Default
+    private Integer loyaltyDiscountPercent = 0;
+    @Builder.Default
+    private Double loyaltyDiscountAmount = 0.0;
+
+    @Transient
+    private String profileCccdFront;
+
+    @Transient
+    private String profileCccdBack;
+
+    @Transient
+    private Boolean cccdFromProfile;
+
+    @Transient
+    private String customerProfileId;
+
+    @Transient
+    private String customerTier;
+
+    @Transient
+    private Integer customerCompletedStays;
+
+    @Transient
+    private String customerFlagStatus;
 }

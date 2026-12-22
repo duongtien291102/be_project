@@ -5,23 +5,21 @@ import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.Transaction;
 import com.hotel.backend.repositories.TransactionRepository;
 import com.hotel.backend.services.RoomAvailabilityService;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
-import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.UUID;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class PaymentSagaService {
 
-    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final DateTimeFormatter TX_DATE_FORMATTER = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
 
     private final TransactionRepository transactionRepository;
@@ -100,7 +98,7 @@ public class PaymentSagaService {
         String txId = (txInput != null && txInput.getId() != null && !txInput.getId().isBlank()
                 && !transactionRepository.existsById(txInput.getId()))
                 ? txInput.getId().trim()
-                : generateUniqueTxId();
+                : HotelDomainUtils.generateUniqueId("TX-", transactionRepository::existsById);
 
         Transaction transaction = Transaction.builder()
                 .id(txId)
@@ -120,6 +118,16 @@ public class PaymentSagaService {
         return transactionRepository.save(transaction);
     }
 
+    public double sumPendingTransactionAmount(String bookingId) {
+        if (bookingId == null || bookingId.isBlank()) {
+            return 0.0;
+        }
+        return transactionRepository.findByBookingId(bookingId).stream()
+                .filter(tx -> tx != null && "Chờ xác nhận".equals(tx.getStatus()))
+                .mapToDouble(tx -> tx.getAmount() != null ? Math.max(0.0, tx.getAmount()) : 0.0)
+                .sum();
+    }
+
     public int compensateCancelPendingTransactions(String bookingId) {
         if (bookingId == null || bookingId.isBlank()) {
             return 0;
@@ -134,21 +142,5 @@ public class PaymentSagaService {
             }
         }
         return cancelledCount;
-    }
-
-    private String generateUniqueTxId() {
-        for (int attempt = 0; attempt < 10; attempt++) {
-            byte[] bytes = new byte[4];
-            SECURE_RANDOM.nextBytes(bytes);
-            StringBuilder sb = new StringBuilder("TX-");
-            for (byte b : bytes) {
-                sb.append(String.format("%02X", b));
-            }
-            String candidate = sb.toString();
-            if (!transactionRepository.existsById(candidate)) {
-                return candidate;
-            }
-        }
-        return "TX-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
     }
 }

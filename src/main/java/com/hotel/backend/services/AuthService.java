@@ -9,10 +9,19 @@ import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.RoleRepository;
 import com.hotel.backend.repositories.UserRepository;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.mongodb.core.FindAndModifyOptions;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.authentication.DisabledException;
+import org.springframework.security.authentication.LockedException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
@@ -25,6 +34,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class AuthService {
@@ -32,29 +42,56 @@ public class AuthService {
     private static final DateTimeFormatter LOGIN_TIME_FMT =
             DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").withZone(ZoneId.of("Asia/Ho_Chi_Minh"));
 
+    private static final String INVALID_CREDENTIALS_MSG = "Tài khoản hoặc mật khẩu không chính xác";
+    private static final String ACCOUNT_LOCKED_MSG = "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa.";
+    private static final String PROFILE_CONFLICT_MSG =
+            "Hồ sơ đã được cập nhật ở tab/thiết bị khác. Vui lòng tải lại trước khi lưu.";
+
     private final AuthenticationManager authenticationManager;
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
+    private final MongoTemplate mongoTemplate;
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenProvider tokenProvider;
+    private final CustomerCrmService customerCrmService;
 
     public AuthResponse login(LoginRequest request) {
         String input = request.getUsernameOrEmail() != null ? request.getUsernameOrEmail().trim() : "";
+        String normalizedInputPhone = normalizePhone(input);
 
         // Tìm kiếm theo username, email, phone hoặc cccd (tránh lỗi 500 nếu dữ liệu cũ bị trùng phone/cccd)
         User user = userRepository.findByUsernameOrEmail(input, input)
                 .or(() -> findUniqueMatch(userRepository.findAllByPhone(input)))
+                .or(() -> (normalizedInputPhone != null && !normalizedInputPhone.isBlank() && !normalizedInputPhone.equals(input))
+                        ? findUniqueMatch(userRepository.findAllByPhone(normalizedInputPhone))
+                        : Optional.empty())
                 .or(() -> findUniqueMatch(userRepository.findAllByCccd(input)))
-                .orElseThrow(() -> new BadCredentialsException("Tài khoản hoặc mật khẩu không chính xác"));
+                .orElseThrow(() -> new BadCredentialsException(INVALID_CREDENTIALS_MSG));
 
-        if (!user.isActive() || "locked".equalsIgnoreCase(user.getStatus())) {
-            throw new BadCredentialsException("Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa.");
+        if (request.getPassword() == null || user.getPassword() == null
+                || !passwordEncoder.matches(request.getPassword(), user.getPassword())) {
+            throw new BadCredentialsException(INVALID_CREDENTIALS_MSG);
         }
 
-        Authentication authentication = authenticationManager.authenticate(
-                new UsernamePasswordAuthenticationToken(user.getUsername(), request.getPassword())
-        );
+        if (!user.isActive() || "locked".equalsIgnoreCase(user.getStatus())) {
+            throw new BadCredentialsException(ACCOUNT_LOCKED_MSG);
+        }
 
+        Authentication authentication;
+        try {
+            authentication = authenticationManager.authenticate(
+                    new UsernamePasswordAuthenticationToken(user.getUsername(), request.getPassword())
+            );
+        } catch (DisabledException | LockedException ex) {
+            throw new BadCredentialsException(ACCOUNT_LOCKED_MSG);
+        } catch (BadCredentialsException ex) {
+            throw new BadCredentialsException(INVALID_CREDENTIALS_MSG);
+        } catch (AuthenticationException ex) {
+            throw new BadCredentialsException(INVALID_CREDENTIALS_MSG);
+        }
+
+        int nextLoginCount = resolvePreviousLoginCount(user) + 1;
+        user.setLoginCount(nextLoginCount);
         user.setLastLogin(LOGIN_TIME_FMT.format(Instant.now()));
         userRepository.save(user);
 
@@ -65,7 +102,7 @@ public class AuthService {
     public AuthResponse register(RegisterRequest request) {
         String username = request.getUsername().trim();
         String email = request.getEmail().trim();
-        String phone = request.getPhone() != null ? request.getPhone().trim() : null;
+        String phone = normalizePhone(request.getPhone());
         String cccd = request.getCccd() != null ? request.getCccd().trim() : null;
         if (userRepository.existsByUsername(username)) {
             throw new IllegalArgumentException("Tên đăng nhập đã tồn tại trong hệ thống.");
@@ -105,13 +142,20 @@ public class AuthService {
                 .roleName("Khách Hàng (User)")
                 .status("active")
                 .lastLogin(nowStr)
+                .loginCount(1)
                 .roles(Set.of("ROLE_USER"))
                 .active(true)
+                .profileVersion(0L)
                 .createdAt(Instant.now())
                 .updatedAt(Instant.now())
                 .build();
 
         User savedUser = userRepository.save(newUser);
+        try {
+            customerCrmService.syncFromUser(savedUser);
+        } catch (Exception ex) {
+            log.warn("Non-fatal CRM sync failure on register for user {}: {}", savedUser.getUsername(), ex.getMessage());
+        }
 
         Authentication authentication = authenticationManager.authenticate(
                 new UsernamePasswordAuthenticationToken(username, request.getPassword())
@@ -132,47 +176,104 @@ public class AuthService {
         User user = userRepository.findByUsername(username)
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy thông tin người dùng."));
 
+        long currentVersion = user.getProfileVersion() != null ? user.getProfileVersion() : 0L;
+        Long clientVersion = profileUpdate.getProfileVersion();
+        if (clientVersion != null && !clientVersion.equals(currentVersion)) {
+            throw new IllegalStateException(PROFILE_CONFLICT_MSG);
+        }
+
+        Update update = new Update();
+
         if (profileUpdate.getFullName() != null && !profileUpdate.getFullName().isBlank()) {
-            user.setFullName(profileUpdate.getFullName().trim());
-            user.setName(profileUpdate.getFullName().trim());
+            String fullName = profileUpdate.getFullName().trim();
+            update.set("fullName", fullName);
+            update.set("name", fullName);
         } else if (profileUpdate.getName() != null && !profileUpdate.getName().isBlank()) {
-            user.setName(profileUpdate.getName().trim());
-            user.setFullName(profileUpdate.getName().trim());
+            String name = profileUpdate.getName().trim();
+            update.set("name", name);
+            update.set("fullName", name);
         }
         if (profileUpdate.getPhone() != null) {
-            String nextPhone = profileUpdate.getPhone().trim();
+            String nextPhone = normalizePhone(profileUpdate.getPhone());
             if (!nextPhone.isBlank() && userRepository.findAllByPhone(nextPhone).stream()
                     .anyMatch(other -> !other.getId().equals(user.getId()))) {
                 throw new IllegalArgumentException("Số điện thoại đã được sử dụng bởi tài khoản khác.");
             }
-            user.setPhone(nextPhone);
+            update.set("phone", nextPhone);
         }
-        if (profileUpdate.getDob() != null) user.setDob(profileUpdate.getDob());
-        if (profileUpdate.getGender() != null) user.setGender(profileUpdate.getGender());
-        if (profileUpdate.getNationality() != null) user.setNationality(profileUpdate.getNationality());
-        if (profileUpdate.getAddress() != null) user.setAddress(profileUpdate.getAddress());
+        if (profileUpdate.getDob() != null) update.set("dob", profileUpdate.getDob());
+        if (profileUpdate.getGender() != null) update.set("gender", profileUpdate.getGender());
+        if (profileUpdate.getNationality() != null) update.set("nationality", profileUpdate.getNationality());
+        if (profileUpdate.getAddress() != null) update.set("address", profileUpdate.getAddress());
         if (profileUpdate.getCccd() != null) {
             String nextCccd = profileUpdate.getCccd().trim();
             if (!nextCccd.isBlank() && userRepository.findAllByCccd(nextCccd).stream()
                     .anyMatch(other -> !other.getId().equals(user.getId()))) {
                 throw new IllegalArgumentException("Số CCCD đã được sử dụng bởi tài khoản khác.");
             }
-            user.setCccd(nextCccd);
+            update.set("cccd", nextCccd);
         }
-        if (profileUpdate.getCccdDate() != null) user.setCccdDate(profileUpdate.getCccdDate());
-        if (profileUpdate.getCccdPlace() != null) user.setCccdPlace(profileUpdate.getCccdPlace());
-        if (profileUpdate.getCccdFront() != null) user.setCccdFront(profileUpdate.getCccdFront());
-        if (profileUpdate.getCccdBack() != null) user.setCccdBack(profileUpdate.getCccdBack());
-        if (profileUpdate.getAvatar() != null) user.setAvatar(profileUpdate.getAvatar());
+        if (profileUpdate.getCccdDate() != null) update.set("cccdDate", profileUpdate.getCccdDate());
+        if (profileUpdate.getCccdPlace() != null) update.set("cccdPlace", profileUpdate.getCccdPlace());
+        if (profileUpdate.getCccdFront() != null) update.set("cccdFront", profileUpdate.getCccdFront());
+        if (profileUpdate.getCccdBack() != null) update.set("cccdBack", profileUpdate.getCccdBack());
+        if (profileUpdate.getAvatar() != null) update.set("avatar", profileUpdate.getAvatar());
 
-        user.setUpdatedAt(Instant.now());
-        User saved = userRepository.save(user);
+        update.set("profileVersion", currentVersion + 1L);
+        update.set("updatedAt", Instant.now());
+
+        Query query;
+        if (clientVersion != null) {
+            if (clientVersion == 0L) {
+                query = Query.query(new Criteria().andOperator(
+                        Criteria.where("_id").is(user.getId()),
+                        new Criteria().orOperator(
+                                Criteria.where("profileVersion").is(0L),
+                                Criteria.where("profileVersion").exists(false),
+                                Criteria.where("profileVersion").is(null)
+                        )
+                ));
+            } else {
+                query = Query.query(Criteria.where("_id").is(user.getId())
+                        .and("profileVersion").is(clientVersion));
+            }
+        } else {
+            query = Query.query(Criteria.where("_id").is(user.getId()));
+        }
+
+        User saved = mongoTemplate.findAndModify(
+                query,
+                update,
+                FindAndModifyOptions.options().returnNew(true),
+                User.class
+        );
+        if (saved == null) {
+            throw new IllegalStateException(PROFILE_CONFLICT_MSG);
+        }
+        try {
+            customerCrmService.syncFromUser(saved);
+        } catch (Exception ex) {
+            log.warn("Non-fatal CRM sync failure on profile update for user {}: {}", saved.getUsername(), ex.getMessage());
+        }
         return buildAuthResponse(saved, null);
     }
 
     private AuthResponse buildAuthResponse(User user, String token) {
         Map<String, Boolean> effectivePermissions = calculateEffectivePermissions(user);
         String displayName = user.getName() != null ? user.getName() : user.getFullName();
+        int effectiveLoginCount = user.getLoginCount() != null
+                ? user.getLoginCount()
+                : (hasRecordedLogin(user.getLastLogin()) ? 1 : 0);
+        boolean isReturningLogin = effectiveLoginCount > 1;
+
+        CustomerCrmService.LoyaltyPricingInfo loyaltyInfo = CustomerCrmService.LoyaltyPricingInfo.defaultNew();
+        if (CustomerCrmService.isCustomerAccount(user)) {
+            try {
+                loyaltyInfo = customerCrmService.resolveLoyaltyForUser(user);
+            } catch (Exception ex) {
+                log.warn("Could not resolve loyalty info for user {}: {}", user.getUsername(), ex.getMessage());
+            }
+        }
 
         return AuthResponse.builder()
                 .token(token)
@@ -196,9 +297,32 @@ public class AuthService {
                 .cccdPlace(user.getCccdPlace())
                 .cccdFront(user.getCccdFront())
                 .cccdBack(user.getCccdBack())
+                .profileVersion(user.getProfileVersion() != null ? user.getProfileVersion() : 0L)
+                .customerProfileId(loyaltyInfo.customerProfileId())
+                .loyaltyTier(loyaltyInfo.effectiveTier())
+                .loyaltyDiscountPercent(loyaltyInfo.discountPercent())
+                .completedStays(loyaltyInfo.completedStays())
+                .totalSpent(loyaltyInfo.totalSpent())
+                .loginCount(effectiveLoginCount)
+                .returningLogin(isReturningLogin)
                 .roles(user.getRoles())
                 .effectivePermissions(effectivePermissions)
                 .build();
+    }
+
+    private boolean hasRecordedLogin(String lastLogin) {
+        if (lastLogin == null) {
+            return false;
+        }
+        String trimmed = lastLogin.trim();
+        return !trimmed.isEmpty() && !"Chưa đăng nhập".equalsIgnoreCase(trimmed);
+    }
+
+    private int resolvePreviousLoginCount(User user) {
+        if (user.getLoginCount() != null && user.getLoginCount() > 0) {
+            return user.getLoginCount();
+        }
+        return hasRecordedLogin(user.getLastLogin()) ? 1 : 0;
     }
 
     private Map<String, Boolean> calculateEffectivePermissions(User user) {
@@ -221,6 +345,22 @@ public class AuthService {
         }
 
         return permissions;
+    }
+
+    private String normalizePhone(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        boolean hasPlus = trimmed.startsWith("+");
+        String digits = trimmed.replaceAll("\\D", "");
+        if (digits.isEmpty()) {
+            return "";
+        }
+        return hasPlus ? "+" + digits : digits;
     }
 
     private Optional<User> findUniqueMatch(List<User> matches) {

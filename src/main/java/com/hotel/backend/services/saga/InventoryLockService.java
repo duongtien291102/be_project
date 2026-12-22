@@ -13,7 +13,10 @@ import org.springframework.stereotype.Service;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -160,6 +163,89 @@ public class InventoryLockService {
             return;
         }
         roomNightLockRepository.deleteByBookingIdAndRoomId(bookingId, roomId);
+    }
+
+    public List<RoomNightLock> acquireSpecificRoomNights(
+            String sagaId,
+            String bookingId,
+            String roomId,
+            List<LocalDate> dates,
+            String lockType,
+            Instant expiresAt) {
+        if (dates == null || dates.isEmpty()) {
+            return List.of();
+        }
+        List<LocalDate> sortedDates = dates.stream().distinct().sorted().toList();
+        LocalDate minDate = sortedDates.get(0);
+        LocalDate maxExclusive = sortedDates.get(sortedDates.size() - 1).plusDays(1);
+        Set<String> targetDateStrings = sortedDates.stream().map(LocalDate::toString).collect(Collectors.toSet());
+
+        Instant now = Instant.now();
+        List<RoomNightLock> existingInRange = roomNightLockRepository
+                .findByRoomIdAndStayDateGreaterThanEqualAndStayDateLessThan(
+                        roomId, minDate.toString(), maxExclusive.toString());
+        List<RoomNightLock> expiredHolds = existingInRange.stream()
+                .filter(lock -> targetDateStrings.contains(lock.getStayDate()))
+                .filter(lock -> "HOLD".equalsIgnoreCase(lock.getLockType())
+                        && lock.getExpiresAt() != null
+                        && lock.getExpiresAt().isBefore(now))
+                .toList();
+        if (!expiredHolds.isEmpty()) {
+            roomNightLockRepository.deleteAll(expiredHolds);
+        }
+
+        String normalizedLockType = "HOLD".equalsIgnoreCase(lockType) ? "HOLD" : "CONFIRMED";
+        Instant effectiveExpiry = "HOLD".equals(normalizedLockType) ? expiresAt : null;
+
+        List<RoomNightLock> insertedLocks = new ArrayList<>();
+        for (LocalDate date : sortedDates) {
+            String stayDate = date.toString();
+            RoomNightLock lock = RoomNightLock.builder()
+                    .roomId(roomId)
+                    .stayDate(stayDate)
+                    .bookingId(bookingId)
+                    .sagaId(sagaId)
+                    .lockType(normalizedLockType)
+                    .expiresAt(effectiveExpiry)
+                    .createdAt(now)
+                    .build();
+            try {
+                insertedLocks.add(roomNightLockRepository.insert(lock));
+            } catch (DuplicateKeyException ex) {
+                if (!insertedLocks.isEmpty()) {
+                    roomNightLockRepository.deleteAll(insertedLocks);
+                }
+                Instant conflictCheckNow = Instant.now();
+                List<String> conflictingDates = roomNightLockRepository
+                        .findByRoomIdAndStayDateGreaterThanEqualAndStayDateLessThan(
+                                roomId, minDate.toString(), maxExclusive.toString())
+                        .stream()
+                        .filter(l -> targetDateStrings.contains(l.getStayDate()))
+                        .filter(l -> roomAvailabilityService.isLockActive(l, conflictCheckNow))
+                        .map(RoomNightLock::getStayDate)
+                        .distinct()
+                        .sorted()
+                        .toList();
+                if (conflictingDates.isEmpty()) {
+                    conflictingDates = List.of(stayDate);
+                }
+                BookingConflictPayload payload = roomAvailabilityService.buildConflictPayload(
+                        roomId, minDate, maxExclusive, conflictingDates);
+                throw new BookingConflictException(
+                        "Phòng " + roomId + " đã kín lịch vào các đêm: " + String.join(", ", conflictingDates) + ".",
+                        payload,
+                        ex);
+            }
+        }
+        return insertedLocks;
+    }
+
+    public void releaseSpecificRoomNights(String bookingId, String roomId, Collection<String> stayDates) {
+        if (bookingId == null || bookingId.isBlank() || roomId == null || roomId.isBlank()
+                || stayDates == null || stayDates.isEmpty()) {
+            return;
+        }
+        roomNightLockRepository.deleteByBookingIdAndRoomIdAndStayDateIn(bookingId, roomId, stayDates);
     }
 
     public void releaseRoomNightsFromDate(String bookingId, LocalDate fromDate) {

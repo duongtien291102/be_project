@@ -78,6 +78,8 @@ public class User {
 
     private String lastLogin;
 
+    private Integer loginCount;
+
     @Builder.Default
     private Set<String> roles = new HashSet<>();
 
@@ -89,6 +91,9 @@ public class User {
 
     @Builder.Default
     private long tokenVersion = 0L;
+
+    @Builder.Default
+    private Long profileVersion = 0L;
 
     @Builder.Default
     private Integer trustScore = 30;

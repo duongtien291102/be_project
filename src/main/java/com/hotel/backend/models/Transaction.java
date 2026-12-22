@@ -28,6 +28,14 @@ public class Transaction {
     @NotBlank(message = "Loại/nội dung giao dịch không được để trống")
     private String type; // e.g. "Đặt cọc giữ phòng 50%", "Tiền phòng", "Thanh toán toàn bộ 100%"
 
+    private String category; // "SERVICE", "ROOM", "REFUND", "PENALTY"
+
+    @Builder.Default
+    private String direction = "IN"; // "IN" (thu vào) or "OUT" (chi hoàn tiền)
+
+    private String refundRequestId;
+    private String referenceCode; // Mã giao dịch ngân hàng / UNC
+
     @NotBlank(message = "Phương thức thanh toán không được để trống")
     private String method; // "VietQR", "Tiền mặt", "Thẻ tín dụng"
 

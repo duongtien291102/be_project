@@ -1,11 +1,15 @@
 package com.hotel.backend.config;
 
 import com.hotel.backend.models.Booking;
+import com.hotel.backend.models.CustomerProfile;
 import com.hotel.backend.models.HoldAttempt;
+import com.hotel.backend.models.RefundRequest;
 import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.RoomNightLockRepository;
+import com.hotel.backend.services.CustomerCrmService;
 import com.hotel.backend.services.RoomAvailabilityService;
+import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.CommandLineRunner;
@@ -21,7 +25,6 @@ import org.springframework.stereotype.Component;
 
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 
@@ -36,12 +39,19 @@ public class MongoIndexInitializer implements CommandLineRunner {
     private final MongoTemplate mongoTemplate;
     private final RoomNightLockRepository roomNightLockRepository;
     private final RoomAvailabilityService roomAvailabilityService;
+    private final CustomerCrmService customerCrmService;
 
     @Override
     public void run(String... args) {
         ensureIndexes();
         backfillActiveBookingLocks();
         roomAvailabilityService.recomputeAllTodayRoomStatuses(false);
+        try {
+            customerCrmService.syncAllFromUsersAndBookings();
+            log.info("Synchronized customer_profiles from existing users and bookings.");
+        } catch (Exception ex) {
+            log.warn("Non-fatal error syncing customer_profiles on startup: {}", ex.getMessage());
+        }
     }
 
     private void ensureIndexes() {
@@ -99,8 +109,37 @@ public class MongoIndexInitializer implements CommandLineRunner {
                 .on("userId", Sort.Direction.ASC)
                 .on("status", Sort.Direction.ASC)
                 .named("idx_bookings_user_status"));
+        bookingIndexOps.createIndex(new Index()
+                .on("phone", Sort.Direction.ASC)
+                .named("idx_bookings_phone"));
+        bookingIndexOps.createIndex(new Index()
+                .on("cccd", Sort.Direction.ASC)
+                .named("idx_bookings_cccd"));
 
-        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts, waitlist_entries and bookings.");
+        IndexOperations customerIndexOps = mongoTemplate.indexOps(CustomerProfile.class);
+        customerIndexOps.createIndex(new Index()
+                .on("userId", Sort.Direction.ASC)
+                .named("idx_customer_profiles_user_id"));
+        customerIndexOps.createIndex(new Index()
+                .on("cccd", Sort.Direction.ASC)
+                .named("idx_customer_profiles_cccd"));
+        customerIndexOps.createIndex(new Index()
+                .on("normalizedPhone", Sort.Direction.ASC)
+                .named("idx_customer_profiles_normalized_phone"));
+
+        IndexOperations refundIndexOps = mongoTemplate.indexOps(RefundRequest.class);
+        refundIndexOps.createIndex(new Index()
+                .on("bookingId", Sort.Direction.ASC)
+                .named("idx_refund_requests_booking_id"));
+        refundIndexOps.createIndex(new Index()
+                .on("status", Sort.Direction.ASC)
+                .on("createdAt", Sort.Direction.DESC)
+                .named("idx_refund_requests_status_created"));
+        refundIndexOps.createIndex(new Index()
+                .on("userId", Sort.Direction.ASC)
+                .named("idx_refund_requests_user_id"));
+
+        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts, waitlist_entries, bookings, customer_profiles and refund_requests.");
     }
 
     private void backfillActiveBookingLocks() {
@@ -119,8 +158,8 @@ public class MongoIndexInitializer implements CommandLineRunner {
                 continue;
             }
 
-            LocalDate checkIn = parseLocalDate(booking.getCheckIn());
-            LocalDate checkOut = parseLocalDate(booking.getCheckOut());
+            LocalDate checkIn = HotelDomainUtils.parseLocalDate(booking.getCheckIn());
+            LocalDate checkOut = HotelDomainUtils.parseLocalDate(booking.getCheckOut());
             if (checkIn == null || checkOut == null || checkOut.isBefore(checkIn)) {
                 log.warn("Skipping backfill for booking {} due to invalid dates: checkIn='{}', checkOut='{}'",
                         booking.getId(), booking.getCheckIn(), booking.getCheckOut());
@@ -165,27 +204,5 @@ public class MongoIndexInitializer implements CommandLineRunner {
 
         log.info("Backfill completed for active bookings: scanned={}, backfilledBookings={}, insertedLocks={}",
                 activeBookings.size(), backfilledBookings, insertedLocks);
-    }
-
-    private LocalDate parseLocalDate(String raw) {
-        if (raw == null) {
-            return null;
-        }
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty()) {
-            return null;
-        }
-        try {
-            return LocalDate.parse(trimmed);
-        } catch (DateTimeParseException ex) {
-            if (trimmed.length() > 10 && (trimmed.charAt(10) == 'T' || trimmed.charAt(10) == ' ')) {
-                try {
-                    return LocalDate.parse(trimmed.substring(0, 10));
-                } catch (DateTimeParseException ignored) {
-                    return null;
-                }
-            }
-            return null;
-        }
     }
 }

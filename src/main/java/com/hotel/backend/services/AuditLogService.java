@@ -3,6 +3,7 @@ package com.hotel.backend.services;
 import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.models.AuditLog;
 import com.hotel.backend.repositories.AuditLogRepository;
+import com.hotel.backend.utils.HotelDomainUtils;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,6 +27,10 @@ import java.util.UUID;
 public class AuditLogService {
 
     private final AuditLogRepository auditLogRepository;
+
+    public static String formatVnd(Double amount) {
+        return HotelDomainUtils.formatVnd(amount);
+    }
 
     public void log(String action, String entityType, String entityId, String summary) {
         log(action, entityType, entityId, summary, null);
