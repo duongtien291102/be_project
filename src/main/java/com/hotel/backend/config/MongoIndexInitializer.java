@@ -5,6 +5,7 @@ import com.hotel.backend.models.CustomerProfile;
 import com.hotel.backend.models.HoldAttempt;
 import com.hotel.backend.models.RefundRequest;
 import com.hotel.backend.models.RoomNightLock;
+import com.hotel.backend.models.Transaction;
 import com.hotel.backend.models.WaitlistEntry;
 import com.hotel.backend.repositories.RoomNightLockRepository;
 import com.hotel.backend.services.CustomerCrmService;
@@ -19,6 +20,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.index.Index;
 import org.springframework.data.mongodb.core.index.IndexOperations;
+import org.springframework.data.mongodb.core.index.PartialIndexFilter;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.stereotype.Component;
@@ -139,7 +141,14 @@ public class MongoIndexInitializer implements CommandLineRunner {
                 .on("userId", Sort.Direction.ASC)
                 .named("idx_refund_requests_user_id"));
 
-        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts, waitlist_entries, bookings, customer_profiles and refund_requests.");
+        IndexOperations txIndexOps = mongoTemplate.indexOps(Transaction.class);
+        txIndexOps.createIndex(new Index()
+                .on("refundRequestId", Sort.Direction.ASC)
+                .named("uniq_transactions_refund_request_id")
+                .unique()
+                .partial(PartialIndexFilter.of(Criteria.where("refundRequestId").gt(""))));
+
+        log.info("Ensured MongoDB indexes on room_night_locks, hold_attempts, waitlist_entries, bookings, customer_profiles, refund_requests and transactions.");
     }
 
     private void backfillActiveBookingLocks() {

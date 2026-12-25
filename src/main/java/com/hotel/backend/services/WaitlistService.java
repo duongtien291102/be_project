@@ -1,8 +1,11 @@
 package com.hotel.backend.services;
 
 import com.hotel.backend.config.UserPrincipal;
+import com.hotel.backend.models.Room;
+import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.models.User;
 import com.hotel.backend.models.WaitlistEntry;
+import com.hotel.backend.repositories.RoomNightLockRepository;
 import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.repositories.WaitlistRepository;
@@ -32,6 +35,7 @@ public class WaitlistService {
 
     private final WaitlistRepository waitlistRepository;
     private final RoomRepository roomRepository;
+    private final RoomNightLockRepository roomNightLockRepository;
     private final UserRepository userRepository;
     private final RealtimeNotificationService realtimeNotificationService;
 
@@ -125,10 +129,11 @@ public class WaitlistService {
         if (roomId == null || roomId.isBlank()) {
             return Optional.empty();
         }
+        Instant now = Instant.now();
         List<WaitlistEntry> waiters = waitlistRepository.findByRoomIdAndStatusOrderByCreatedAtAsc(roomId, "WAITING");
         for (WaitlistEntry entry : waiters) {
-            if (rangesOverlap(entry.getCheckIn(), entry.getCheckOut(), checkIn, checkOut)) {
-                Instant now = Instant.now();
+            if (rangesOverlap(entry.getCheckIn(), entry.getCheckOut(), checkIn, checkOut)
+                    && isFullRangeAvailableForWaiter(entry, now)) {
                 entry.setStatus("NOTIFIED");
                 entry.setPriorityExpiresAt(now.plus(PRIORITY_WINDOW_MINUTES, ChronoUnit.MINUTES));
                 entry.setUpdatedAt(now);
@@ -200,6 +205,39 @@ public class WaitlistService {
                 waitlistRepository.save(entry);
             }
         }
+    }
+
+    private boolean isFullRangeAvailableForWaiter(WaitlistEntry entry, Instant now) {
+        LocalDate entryCheckIn = HotelDomainUtils.parseLocalDate(entry.getCheckIn());
+        LocalDate entryCheckOut = HotelDomainUtils.parseLocalDate(entry.getCheckOut());
+        if (entryCheckIn == null || entryCheckOut == null || !entryCheckOut.isAfter(entryCheckIn)) {
+            return false;
+        }
+        LocalDate today = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE);
+        if (entryCheckIn.isBefore(today)) {
+            return false;
+        }
+        Room room = roomRepository.findById(entry.getRoomId()).orElse(null);
+        if (room == null || "Bảo trì".equalsIgnoreCase(room.getStatus())) {
+            return false;
+        }
+        boolean includesToday = !entryCheckIn.isAfter(today) && entryCheckOut.isAfter(today);
+        if (includesToday && ("Đang thuê".equalsIgnoreCase(room.getStatus())
+                || "Đang dọn".equalsIgnoreCase(room.getStatus()))) {
+            return false;
+        }
+        List<RoomNightLock> locks = roomNightLockRepository
+                .findByRoomIdAndStayDateGreaterThanEqualAndStayDateLessThan(
+                        entry.getRoomId(), entry.getCheckIn(), entry.getCheckOut());
+        boolean hasActiveLock = locks.stream().anyMatch(lock ->
+                !("HOLD".equalsIgnoreCase(lock.getLockType())
+                        && lock.getExpiresAt() != null
+                        && lock.getExpiresAt().isBefore(now)));
+        if (hasActiveLock) {
+            return false;
+        }
+        return findBlockingPriorityWaiter(
+                entry.getRoomId(), entry.getCheckIn(), entry.getCheckOut(), entry.getUserId()).isEmpty();
     }
 
     private boolean rangesOverlap(String startA, String endA, String startB, String endB) {

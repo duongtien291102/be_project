@@ -37,7 +37,7 @@ public class BookingHoldPolicyService {
     private final TurnstileVerificationService turnstileVerificationService;
     private final HoldCircuitBreakerService holdCircuitBreakerService;
 
-    @Value("${app.booking.hold-ttl-seconds:120}")
+    @Value("${app.booking.hold-ttl-seconds:600}")
     private long holdTtlSeconds;
 
     public record HoldPolicyResult(int trustScore, long effectiveHoldTtlSeconds) {}

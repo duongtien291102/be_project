@@ -26,6 +26,7 @@ import com.hotel.backend.services.TrustScoreService;
 import com.hotel.backend.services.WaitlistService;
 import com.hotel.backend.services.saga.BookingCancellationSagaHandler;
 import com.hotel.backend.services.saga.BookingCommandService;
+import com.hotel.backend.services.saga.BookingModificationSagaHandler;
 import com.hotel.backend.services.saga.BookingNoShowSagaHandler;
 import com.hotel.backend.services.saga.BookingRescheduleSagaHandler;
 import com.hotel.backend.services.saga.InventoryLockService;
@@ -37,6 +38,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.mongodb.core.FindAndModifyOptions;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 
 import java.time.Instant;
@@ -45,6 +50,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
@@ -71,6 +77,7 @@ class BookingLifecycleAndRefundUnitTest {
     @Mock private RealtimeNotificationService realtimeNotificationService;
     @Mock private AuditLogService auditLogService;
     @Mock private SagaEventPublisher sagaEventPublisher;
+    @Mock private MongoTemplate mongoTemplate;
 
     private CancellationPolicyService policyService;
     private BookingCommandService commandService;
@@ -78,6 +85,7 @@ class BookingLifecycleAndRefundUnitTest {
     private BookingCancellationSagaHandler cancelHandler;
     private BookingRescheduleSagaHandler rescheduleHandler;
     private BookingNoShowSagaHandler noShowHandler;
+    private BookingModificationSagaHandler modificationHandler;
 
     private UserPrincipal managerPrincipal;
     private UserPrincipal cashierPrincipal;
@@ -90,7 +98,7 @@ class BookingLifecycleAndRefundUnitTest {
         commandService = new BookingCommandService(bookingRepository);
         refundService = new RefundManagementService(
                 refundRequestRepository, bookingRepository, transactionRepository,
-                userRepository, realtimeNotificationService, auditLogService);
+                userRepository, realtimeNotificationService, auditLogService, mongoTemplate);
         cancelHandler = new BookingCancellationSagaHandler(
                 bookingRepository, bookingSagaRepository, roomRepository, policyService,
                 refundService, paymentSagaService, inventoryLockService,
@@ -104,6 +112,10 @@ class BookingLifecycleAndRefundUnitTest {
                 refundService, paymentSagaService, inventoryLockService,
                 roomAvailabilityService, waitlistService, trustScoreService,
                 customerCrmService, sagaEventPublisher);
+        modificationHandler = new BookingModificationSagaHandler(
+                roomRepository, bookingRepository, bookingSagaRepository,
+                roomAvailabilityService, inventoryLockService, commandService,
+                paymentSagaService, sagaEventPublisher, customerCrmService);
 
         managerPrincipal = new UserPrincipal(
                 "mgr-1", "manager", "pw", "manager@hotel.vn", "Manager", true,
@@ -258,6 +270,9 @@ class BookingLifecycleAndRefundUnitTest {
         assertThat(approved.isOverrideApplied()).isTrue();
         assertThat(booking.getRefundStatus()).isEqualTo("APPROVED");
 
+        when(mongoTemplate.findAndModify(
+                any(Query.class), any(Update.class), any(FindAndModifyOptions.class), eq(RefundRequest.class)))
+                .thenReturn(rf);
         RefundRequest completed = refundService.completeRefund("RF-100",
                 RefundActionRequest.builder()
                         .refundMethod("VietQR")
@@ -277,5 +292,115 @@ class BookingLifecycleAndRefundUnitTest {
         assertThat(outflow.getAmount()).isEqualTo(2_500_000.0);
         assertThat(outflow.getReferenceCode()).isEqualTo("UNC-20261221-88");
         assertThat(outflow.getRefundRequestId()).isEqualTo("RF-100");
+    }
+
+    @Test
+    void cancellationAbortsWithoutSavingBookingOrReleasingLocksWhenRefundCreationFails() {
+        LocalDate checkIn = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE).plusDays(5);
+        Booking booking = Booking.builder()
+                .id("BK-CXL-FAIL-1").userId("usr-1").roomId("R-101").roomName("Deluxe Ocean")
+                .checkIn(checkIn.toString()).checkOut(checkIn.plusDays(2).toString()).nights(2)
+                .totalAmount(4_000_000.0).paidAmount(2_000_000.0).remainingAmount(2_000_000.0)
+                .status("Chờ check-in").cancellationPolicyCode("FLEXIBLE_72H").build();
+        when(bookingRepository.findById("BK-CXL-FAIL-1")).thenReturn(Optional.of(booking));
+        when(refundRequestRepository.save(any(RefundRequest.class)))
+                .thenThrow(new RuntimeException("Mongo write failure"));
+
+        CancelBookingRequest req = CancelBookingRequest.builder()
+                .reason("Đổi kế hoạch").resolution("REFUND")
+                .bankName("MB Bank").bankAccountNo("0123456789").bankAccountName("NGUYEN VAN A").build();
+
+        assertThatThrownBy(() -> cancelHandler.cancelBookingWithPolicySaga("BK-CXL-FAIL-1", req, guestPrincipal, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Mongo write failure");
+
+        verify(bookingRepository, never()).save(any(Booking.class));
+        verify(inventoryLockService, never()).releaseRoomNights("BK-CXL-FAIL-1");
+    }
+
+    @Test
+    void cancellationRollsBackCreatedRefundWhenSavingBookingFails() {
+        LocalDate checkIn = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE).plusDays(5);
+        Booking booking = Booking.builder()
+                .id("BK-CXL-FAIL-2").userId("usr-1").roomId("R-101").roomName("Deluxe Ocean")
+                .checkIn(checkIn.toString()).checkOut(checkIn.plusDays(2).toString()).nights(2)
+                .totalAmount(4_000_000.0).paidAmount(2_000_000.0).remainingAmount(2_000_000.0)
+                .status("Chờ check-in").cancellationPolicyCode("FLEXIBLE_72H").build();
+        when(bookingRepository.findById("BK-CXL-FAIL-2")).thenReturn(Optional.of(booking));
+
+        ArgumentCaptor<RefundRequest> createdCap = ArgumentCaptor.forClass(RefundRequest.class);
+        when(refundRequestRepository.save(createdCap.capture())).thenAnswer(inv -> inv.getArgument(0));
+        when(bookingRepository.save(any(Booking.class)))
+                .thenThrow(new RuntimeException("Booking save failure"));
+
+        CancelBookingRequest req = CancelBookingRequest.builder()
+                .reason("Đổi kế hoạch").resolution("REFUND")
+                .bankName("MB Bank").bankAccountNo("0123456789").bankAccountName("NGUYEN VAN A").build();
+
+        lenient().when(refundRequestRepository.findById(any()))
+                .thenAnswer(inv -> {
+                    RefundRequest created = createdCap.getValue();
+                    return created != null && created.getId().equals(inv.getArgument(0))
+                            ? Optional.of(created)
+                            : Optional.empty();
+                });
+
+        assertThatThrownBy(() -> cancelHandler.cancelBookingWithPolicySaga("BK-CXL-FAIL-2", req, guestPrincipal, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Booking save failure");
+
+        verify(refundRequestRepository).deleteById(createdCap.getValue().getId());
+        verify(inventoryLockService, never()).releaseRoomNights("BK-CXL-FAIL-2");
+    }
+
+    @Test
+    void completeRefundRejectsConcurrentClaimWithoutCreatingDuplicateTransaction() {
+        RefundRequest rf = RefundRequest.builder()
+                .id("RF-DUP-1").bookingId("BK-RF-DUP").customerName("Nguyen B")
+                .originalPaidAmount(2_000_000.0).penaltyAmount(0.0).refundableAmount(2_000_000.0)
+                .status("APPROVED").refundMethod("VietQR").build();
+        when(refundRequestRepository.findById("RF-DUP-1")).thenReturn(Optional.of(rf));
+        when(mongoTemplate.findAndModify(
+                any(Query.class), any(Update.class), any(FindAndModifyOptions.class), eq(RefundRequest.class)))
+                .thenReturn(null);
+
+        assertThatThrownBy(() -> refundService.completeRefund(
+                "RF-DUP-1",
+                RefundActionRequest.builder().refundMethod("VietQR").build(),
+                cashierPrincipal))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("đang được nhân viên khác xử lý");
+
+        verify(transactionRepository, never()).save(any(Transaction.class));
+    }
+
+    @Test
+    void transitionToCompletedRejectsUnpaidBalanceAndSucceedsWhenFullyPaid() {
+        LocalDate checkIn = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE);
+        Booking unpaid = Booking.builder()
+                .id("BK-CO-1").roomId("R-101").status("Đã check-in")
+                .checkIn(checkIn.toString()).checkOut(checkIn.plusDays(2).toString())
+                .totalAmount(4_000_000.0).paidAmount(2_000_000.0).remainingAmount(2_000_000.0)
+                .build();
+        when(bookingRepository.findById("BK-CO-1")).thenReturn(Optional.of(unpaid));
+
+        assertThatThrownBy(() -> modificationHandler.transitionBookingStatus(
+                "BK-CO-1", "Đã hoàn thành", 2_000_000.0, 2_000_000.0, true))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("còn số dư chưa thanh toán");
+        verify(bookingRepository, never()).save(any(Booking.class));
+
+        Booking paid = Booking.builder()
+                .id("BK-CO-2").roomId("R-101").status("Đã check-in")
+                .checkIn(checkIn.toString()).checkOut(checkIn.plusDays(2).toString())
+                .totalAmount(4_000_000.0).paidAmount(4_000_000.0).remainingAmount(0.0)
+                .build();
+        when(bookingRepository.findById("BK-CO-2")).thenReturn(Optional.of(paid));
+
+        Booking completed = modificationHandler.transitionBookingStatus(
+                "BK-CO-2", "Đã hoàn thành", 4_000_000.0, 0.0, true);
+        assertThat(completed.getStatus()).isEqualTo("Đã hoàn thành");
+        assertThat(completed.getPaidAmount()).isEqualTo(4_000_000.0);
+        assertThat(completed.getRemainingAmount()).isEqualTo(0.0);
     }
 }

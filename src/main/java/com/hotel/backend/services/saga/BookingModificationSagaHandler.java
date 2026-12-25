@@ -172,9 +172,19 @@ public class BookingModificationSagaHandler {
         }
 
         if ("Đã hoàn thành".equals(status)) {
+            double effectivePaid = paidAmount != null
+                    ? Math.min(Math.max(0.0, paidAmount), total)
+                    : Math.min(Math.max(0.0, booking.getPaidAmount() != null ? booking.getPaidAmount() : 0.0), total);
+            double effectiveRemaining = Math.max(0.0, total - effectivePaid);
+            if (effectiveRemaining > 0.01) {
+                throw new IllegalStateException(
+                        "Không thể hoàn tất trả phòng khi đơn vẫn còn số dư chưa thanh toán ("
+                                + HotelDomainUtils.formatVnd(effectiveRemaining)
+                                + "). Vui lòng ghi nhận giao dịch quyết toán đủ trước khi check-out.");
+            }
             booking.setStatus("Đã hoàn thành");
             booking.setHoldExpiresAt(null);
-            booking.setPaidAmount(total);
+            booking.setPaidAmount(effectivePaid);
             booking.setRemainingAmount(0.0);
             Booking saved = bookingRepository.save(booking);
 

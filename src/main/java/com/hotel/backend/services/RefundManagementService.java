@@ -11,6 +11,13 @@ import com.hotel.backend.repositories.TransactionRepository;
 import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.utils.HotelDomainUtils;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.mongodb.core.FindAndModifyOptions;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 
@@ -19,14 +26,17 @@ import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class RefundManagementService {
 
     public static final String STATUS_PENDING = "PENDING_APPROVAL";
     public static final String STATUS_APPROVED = "APPROVED";
+    public static final String STATUS_PROCESSING = "PROCESSING";
     public static final String STATUS_COMPLETED = "COMPLETED";
     public static final String STATUS_REJECTED = "REJECTED";
     public static final String STATUS_CANCELLED = "CANCELLED";
@@ -42,6 +52,7 @@ public class RefundManagementService {
     private final UserRepository userRepository;
     private final RealtimeNotificationService realtimeNotificationService;
     private final AuditLogService auditLogService;
+    private final MongoTemplate mongoTemplate;
 
     public RefundRequest createRefundRequest(
             Booking booking,
@@ -180,20 +191,17 @@ public class RefundManagementService {
 
         boolean canApprove = HotelDomainUtils.hasAnyAuthority(
                 actor, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "approve_refund");
-        if (STATUS_PENDING.equals(rf.getStatus())) {
+        String previousStatus = rf.getStatus();
+        if (STATUS_PENDING.equals(previousStatus)) {
             if (!canApprove) {
                 throw new AccessDeniedException(
                         "Yêu cầu hoàn tiền cần được Quản lý duyệt (APPROVED) trước khi thu ngân xác nhận chi hoàn.");
             }
-            rf.setApprovedBy(resolveActorName(actor));
-            rf.setApprovedAt(Instant.now());
-        } else if (!STATUS_APPROVED.equals(rf.getStatus())) {
+        } else if (!STATUS_APPROVED.equals(previousStatus)) {
             throw new IllegalStateException(
-                    "Chỉ có thể hoàn tất yêu cầu hoàn tiền đã được duyệt (hiện tại: " + rf.getStatus() + ").");
+                    "Chỉ có thể hoàn tất yêu cầu hoàn tiền đã được duyệt (hiện tại: " + previousStatus + ").");
         }
 
-        String actorName = resolveActorName(actor);
-        Instant now = Instant.now();
         String requestedMethod = req != null && !HotelDomainUtils.isBlank(req.getRefundMethod())
                 ? req.getRefundMethod().trim()
                 : (!HotelDomainUtils.isBlank(rf.getRefundMethod()) ? rf.getRefundMethod() : "VietQR");
@@ -203,70 +211,150 @@ public class RefundManagementService {
         if (!validRefundMethods.contains(requestedMethod)) {
             throw new IllegalArgumentException("Phương thức hoàn tiền không hợp lệ: " + requestedMethod);
         }
-        String transferRef = req != null ? trimToNull(req.getBankTransferRef()) : null;
-        double amount = rf.getRefundableAmount() != null ? Math.max(0.0, rf.getRefundableAmount()) : 0.0;
 
-        Transaction savedTx = null;
-        if (METHOD_CREDIT_VOUCHER.equalsIgnoreCase(requestedMethod)) {
-            rf.setRefundMethod(METHOD_CREDIT_VOUCHER);
-            bookingRepository.findById(rf.getBookingId()).ifPresent(b -> {
-                double existingCredit = b.getCreditBalance() != null ? Math.max(0.0, b.getCreditBalance()) : 0.0;
-                b.setCreditBalance(existingCredit + amount);
-                b.setRefundStatus("CREDIT_HELD");
-                bookingRepository.save(b);
-            });
-        } else {
-            rf.setRefundMethod(requestedMethod);
-            if (amount > 0.0) {
-                var zoned = now.atZone(RoomAvailabilityService.HOTEL_ZONE);
-                Transaction outflow = Transaction.builder()
-                        .id(HotelDomainUtils.generateUniqueId("TX-", transactionRepository::existsById))
-                        .bookingId(rf.getBookingId())
-                        .customerName(rf.getCustomerName() != null ? rf.getCustomerName() : "Khách hàng")
-                        .type("Hoàn tiền đơn " + rf.getBookingId())
-                        .category("REFUND")
-                        .direction("OUT")
-                        .method(requestedMethod)
-                        .amount(amount)
-                        .date(TX_DATE_FORMATTER.format(now))
-                        .year(zoned.getYear())
-                        .month(zoned.getMonthValue())
-                        .staff(actorName)
-                        .status("Đã hoàn tất")
-                        .refundRequestId(rf.getId())
-                        .referenceCode(transferRef)
-                        .createdAtInstant(now)
-                        .build();
-                savedTx = transactionRepository.save(outflow);
-                rf.setRefundTransactionId(savedTx.getId());
-                broadcastTransactionCreated(savedTx);
-            }
-            bookingRepository.findById(rf.getBookingId()).ifPresent(b -> {
-                b.setRefundStatus(STATUS_COMPLETED);
-                bookingRepository.save(b);
-            });
+        String actorName = resolveActorName(actor);
+        Instant now = Instant.now();
+        String transferRef = req != null ? trimToNull(req.getBankTransferRef()) : null;
+
+        List<String> claimableStatuses = canApprove
+                ? List.of(STATUS_APPROVED, STATUS_PENDING)
+                : List.of(STATUS_APPROVED);
+        Query claimQuery = Query.query(Criteria.where("_id").is(id).and("status").in(claimableStatuses));
+        Update claimUpdate = new Update()
+                .set("status", STATUS_PROCESSING)
+                .set("processedBy", actorName)
+                .set("updatedAt", now);
+        if (STATUS_PENDING.equals(previousStatus) && canApprove) {
+            claimUpdate.set("approvedBy", actorName).set("approvedAt", now);
+        }
+        RefundRequest claimed = mongoTemplate.findAndModify(
+                claimQuery,
+                claimUpdate,
+                FindAndModifyOptions.options().returnNew(true),
+                RefundRequest.class);
+        if (claimed == null) {
+            throw new IllegalStateException(
+                    "Yêu cầu hoàn tiền đang được nhân viên khác xử lý hoặc đã hoàn tất. Vui lòng tải lại trang.");
         }
 
-        rf.setStatus(STATUS_COMPLETED);
-        rf.setProcessedBy(actorName);
-        rf.setProcessedAt(now);
-        rf.setBankTransferRef(transferRef);
-        rf.setPayoutNote(req != null ? trimToNull(req.getNote()) : null);
-        rf.setUpdatedAt(now);
+        boolean payoutCommitted = false;
+        try {
+            double amount = claimed.getRefundableAmount() != null ? Math.max(0.0, claimed.getRefundableAmount()) : 0.0;
+            Transaction savedTx = null;
+            if (METHOD_CREDIT_VOUCHER.equalsIgnoreCase(requestedMethod)) {
+                claimed.setRefundMethod(METHOD_CREDIT_VOUCHER);
+                Optional<Booking> bookingOpt = bookingRepository.findById(claimed.getBookingId());
+                if (bookingOpt.isPresent()) {
+                    Booking b = bookingOpt.get();
+                    double existingCredit = b.getCreditBalance() != null ? Math.max(0.0, b.getCreditBalance()) : 0.0;
+                    b.setCreditBalance(existingCredit + amount);
+                    b.setRefundStatus("CREDIT_HELD");
+                    bookingRepository.save(b);
+                    payoutCommitted = true;
+                }
+            } else {
+                claimed.setRefundMethod(requestedMethod);
+                if (amount > 0.0) {
+                    if (transactionRepository.existsByRefundRequestId(claimed.getId())) {
+                        throw new IllegalStateException("Yêu cầu hoàn tiền này đã có giao dịch chi hoàn trước đó.");
+                    }
+                    var zoned = now.atZone(RoomAvailabilityService.HOTEL_ZONE);
+                    Transaction outflow = Transaction.builder()
+                            .id(HotelDomainUtils.generateUniqueId("TX-", transactionRepository::existsById))
+                            .bookingId(claimed.getBookingId())
+                            .customerName(claimed.getCustomerName() != null ? claimed.getCustomerName() : "Khách hàng")
+                            .type("Hoàn tiền đơn " + claimed.getBookingId())
+                            .category("REFUND")
+                            .direction("OUT")
+                            .method(requestedMethod)
+                            .amount(amount)
+                            .date(TX_DATE_FORMATTER.format(now))
+                            .year(zoned.getYear())
+                            .month(zoned.getMonthValue())
+                            .staff(actorName)
+                            .status("Đã hoàn tất")
+                            .refundRequestId(claimed.getId())
+                            .referenceCode(transferRef)
+                            .createdAtInstant(now)
+                            .build();
+                    try {
+                        savedTx = transactionRepository.save(outflow);
+                        payoutCommitted = true;
+                    } catch (DuplicateKeyException ex) {
+                        throw new IllegalStateException("Yêu cầu hoàn tiền đã được chi hoàn bởi thao tác khác.", ex);
+                    }
+                    claimed.setRefundTransactionId(savedTx.getId());
+                    broadcastTransactionCreated(savedTx);
+                }
+                bookingRepository.findById(claimed.getBookingId()).ifPresent(b -> {
+                    b.setRefundStatus(STATUS_COMPLETED);
+                    bookingRepository.save(b);
+                });
+            }
 
-        RefundRequest saved = refundRequestRepository.save(rf);
-        broadcastRefundUpdated(saved);
-        auditLogService.log(
-                "COMPLETE_REFUND",
-                "REFUND",
-                saved.getId(),
-                "Hoàn tất chi hoàn tiền " + saved.getId()
-                        + " (Đơn " + saved.getBookingId() + ")"
-                        + " · " + HotelDomainUtils.formatVnd(amount)
-                        + " · Kênh: " + saved.getRefundMethod()
-                        + (transferRef != null ? " · UNC/Ref: " + transferRef : "")
-        );
-        return saved;
+            claimed.setStatus(STATUS_COMPLETED);
+            claimed.setProcessedBy(actorName);
+            claimed.setProcessedAt(now);
+            claimed.setBankTransferRef(transferRef);
+            claimed.setPayoutNote(req != null ? trimToNull(req.getNote()) : null);
+            claimed.setUpdatedAt(now);
+
+            RefundRequest saved = refundRequestRepository.save(claimed);
+            broadcastRefundUpdated(saved);
+            auditLogService.log(
+                    "COMPLETE_REFUND",
+                    "REFUND",
+                    saved.getId(),
+                    "Hoàn tất chi hoàn tiền " + saved.getId()
+                            + " (Đơn " + saved.getBookingId() + ")"
+                            + " · " + HotelDomainUtils.formatVnd(amount)
+                            + " · Kênh: " + saved.getRefundMethod()
+                            + (transferRef != null ? " · UNC/Ref: " + transferRef : "")
+            );
+            return saved;
+        } catch (Exception ex) {
+            if (!payoutCommitted) {
+                try {
+                    Query rollbackQuery = Query.query(Criteria.where("_id").is(id).and("status").is(STATUS_PROCESSING));
+                    Update rollbackUpdate = new Update()
+                            .set("status", previousStatus)
+                            .unset("processedBy")
+                            .set("updatedAt", Instant.now());
+                    if (STATUS_PENDING.equals(previousStatus) && canApprove) {
+                        rollbackUpdate.unset("approvedBy").unset("approvedAt");
+                    }
+                    mongoTemplate.updateFirst(rollbackQuery, rollbackUpdate, RefundRequest.class);
+                } catch (Exception rollbackEx) {
+                    log.warn("Failed to revert RefundRequest {} from PROCESSING to {}: {}",
+                            id, previousStatus, rollbackEx.getMessage());
+                }
+            }
+            throw ex;
+        }
+    }
+
+    public void compensateRollbackRefundRequest(String refundId, String reason) {
+        if (HotelDomainUtils.isBlank(refundId)) {
+            return;
+        }
+        refundRequestRepository.findById(refundId).ifPresent(rf -> {
+            if (!STATUS_PENDING.equals(rf.getStatus()) || !HotelDomainUtils.isBlank(rf.getRefundTransactionId())) {
+                return;
+            }
+            try {
+                refundRequestRepository.deleteById(refundId);
+                log.warn("Rolled back (deleted) RefundRequest {} for booking {}: {}",
+                        refundId, rf.getBookingId(), reason);
+            } catch (Exception ex) {
+                log.warn("Failed to delete RefundRequest {} during rollback ({}), marking CANCELLED: {}",
+                        refundId, reason, ex.getMessage());
+                rf.setStatus(STATUS_CANCELLED);
+                rf.setRejectReason(trimToNull(reason));
+                rf.setUpdatedAt(Instant.now());
+                RefundRequest cancelled = refundRequestRepository.save(rf);
+                broadcastRefundUpdated(cancelled);
+            }
+        });
     }
 
     public RefundRequest rejectRefund(String id, RefundActionRequest req, UserPrincipal actor) {

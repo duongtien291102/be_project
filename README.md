@@ -71,7 +71,7 @@ Sao chép `.env.example` thành `.env` và điền các giá trị phù hợp:
 | `SYSADMIN_FULLNAME` | `Hệ Thống Quản Trị Cấp Cao (SysAdmin)` | Không | Tên hiển thị tài khoản SysAdmin |
 | `SYSADMIN_PASSWORD` | trống | Khuyến nghị | Mật khẩu khởi tạo cho SysAdmin (tự sinh UUID nếu để trống) |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5555,http://localhost:2902,http://127.0.0.1:5555,http://127.0.0.1:2902` | Không | Danh sách origin được phép gọi API, phân tách bằng dấu phẩy |
-| `BOOKING_HOLD_TTL_SECONDS` | `120` | Không | Thời gian giữ chỗ VietQR mặc định (giây) |
+| `BOOKING_HOLD_TTL_SECONDS` | `600` | Không | Thời gian giữ chỗ VietQR mặc định (giây; tự điều chỉnh theo Trust Score / Circuit Breaker) |
 | `BOOKING_EXPIRY_SWEEP_MS` | `10000` | Không | Chu kỳ quét giải phóng đơn giữ chỗ hết hạn (mili-giây) |
 | `BOOKING_QUEUE_WINDOW_MS` | `1500` | Không | Cửa sổ gom yêu cầu đặt phòng đồng thời cho hàng đợi ưu tiên (mili-giây) |
 | `BOOKING_CIRCUIT_BREAKER_WINDOW_DAYS` | `30` | Không | Số ngày tính công suất phòng cho circuit breaker giữ chỗ |

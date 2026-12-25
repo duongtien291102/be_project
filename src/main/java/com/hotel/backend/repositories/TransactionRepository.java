@@ -12,4 +12,5 @@ import java.util.List;
 public interface TransactionRepository extends MongoRepository<Transaction, String> {
     Page<Transaction> findAllByOrderByCreatedAtInstantDesc(Pageable pageable);
     List<Transaction> findByBookingId(String bookingId);
+    boolean existsByRefundRequestId(String refundRequestId);
 }

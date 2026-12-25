@@ -14,6 +14,7 @@ import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.CustomerProfile;
 import com.hotel.backend.models.RefundRequest;
 import com.hotel.backend.models.Room;
+import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.models.Transaction;
 import com.hotel.backend.models.User;
 import com.hotel.backend.models.WaitlistEntry;
@@ -21,6 +22,7 @@ import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.repositories.CustomerProfileRepository;
 import com.hotel.backend.repositories.RefundRequestRepository;
 import com.hotel.backend.repositories.RoleRepository;
+import com.hotel.backend.repositories.RoomNightLockRepository;
 import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.repositories.WaitlistRepository;
@@ -38,6 +40,7 @@ import com.hotel.backend.services.saga.BookingNoShowSagaHandler;
 import com.hotel.backend.utils.HotelDomainUtils;
 import jakarta.validation.ConstraintViolationException;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -213,9 +216,11 @@ class CrudValidationAuditTest {
     void waitlistRejectsPastDateAndDoubleCancel() {
         WaitlistRepository wlRepo = mock(WaitlistRepository.class);
         RoomRepository roomRepo = mock(RoomRepository.class);
+        RoomNightLockRepository lockRepo = mock(RoomNightLockRepository.class);
         WaitlistService svc = new WaitlistService(
                 wlRepo,
                 roomRepo,
+                lockRepo,
                 mock(UserRepository.class),
                 mock(RealtimeNotificationService.class)
         );
@@ -232,6 +237,51 @@ class CrudValidationAuditTest {
     }
 
     @Test
+    void waitlistNotifySkipsPartialOverlapWithRemainingLockAndNotifiesFullyFreeWaiter() {
+        WaitlistRepository wlRepo = mock(WaitlistRepository.class);
+        RoomRepository roomRepo = mock(RoomRepository.class);
+        RoomNightLockRepository lockRepo = mock(RoomNightLockRepository.class);
+        WaitlistService svc = new WaitlistService(
+                wlRepo,
+                roomRepo,
+                lockRepo,
+                mock(UserRepository.class),
+                mock(RealtimeNotificationService.class)
+        );
+
+        LocalDate base = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE).plusDays(10);
+        String d25 = base.toString();
+        String d27 = base.plusDays(2).toString();
+        String d29 = base.plusDays(4).toString();
+
+        WaitlistEntry waiterC = WaitlistEntry.builder()
+                .id("WL-C").userId("U-C").roomId("101").checkIn(d25).checkOut(d29).status("WAITING").build();
+        WaitlistEntry waiterD = WaitlistEntry.builder()
+                .id("WL-D").userId("U-D").roomId("101").checkIn(d25).checkOut(d27).status("WAITING").build();
+
+        when(wlRepo.findByRoomIdAndStatusOrderByCreatedAtAsc("101", "WAITING"))
+                .thenReturn(List.of(waiterC, waiterD));
+        when(wlRepo.findByRoomIdAndStatusOrderByCreatedAtAsc("101", "NOTIFIED"))
+                .thenReturn(List.of());
+        when(roomRepo.findById("101")).thenReturn(Optional.of(
+                Room.builder().id("101").name("Deluxe 101").status("Trống").build()));
+        // Night d27 is still locked, so C [d25, d29) is NOT fully free, while D [d25, d27) IS fully free
+        when(lockRepo.findByRoomIdAndStayDateGreaterThanEqualAndStayDateLessThan("101", d25, d29))
+                .thenReturn(List.of(RoomNightLock.builder()
+                        .roomId("101").stayDate(d27).lockType("CONFIRMED").build()));
+        when(lockRepo.findByRoomIdAndStayDateGreaterThanEqualAndStayDateLessThan("101", d25, d27))
+                .thenReturn(List.of());
+        when(wlRepo.save(any(WaitlistEntry.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        Optional<WaitlistEntry> notified = svc.notifyNextWaiter("101", d25, d27);
+
+        assertTrue(notified.isPresent());
+        assertEquals("WL-D", notified.get().getId());
+        assertEquals("WAITING", waiterC.getStatus());
+        assertEquals("NOTIFIED", waiterD.getStatus());
+    }
+
+    @Test
     void refundApproveRejectsNaNAndCompleteRejectsInvalidMethod() {
         RefundRequestRepository rfRepo = mock(RefundRequestRepository.class);
         RefundManagementService svc = new RefundManagementService(
@@ -240,7 +290,8 @@ class CrudValidationAuditTest {
                 mock(com.hotel.backend.repositories.TransactionRepository.class),
                 mock(UserRepository.class),
                 mock(RealtimeNotificationService.class),
-                mock(AuditLogService.class)
+                mock(AuditLogService.class),
+                mock(MongoTemplate.class)
         );
         UserPrincipal admin = makePrincipal("ADM-1", "admin", "ROLE_ADMIN");
 

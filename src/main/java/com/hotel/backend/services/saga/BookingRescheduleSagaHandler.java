@@ -4,6 +4,7 @@ import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.RescheduleBookingRequest;
 import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.BookingSaga;
+import com.hotel.backend.models.RefundRequest;
 import com.hotel.backend.models.Room;
 import com.hotel.backend.repositories.BookingRepository;
 import com.hotel.backend.repositories.BookingSagaRepository;
@@ -84,6 +85,18 @@ public class BookingRescheduleSagaHandler {
                     "Số lượng khách (" + booking.getGuestCount() + ") vượt quá sức chứa của phòng " + targetRoomId + ".");
         }
 
+        String overpaymentAction = !HotelDomainUtils.isBlank(request.getOverpaymentAction())
+                ? request.getOverpaymentAction().trim().toUpperCase()
+                : "KEEP_CREDIT";
+        if (!"KEEP_CREDIT".equals(overpaymentAction) && !"REFUND".equals(overpaymentAction)) {
+            throw new IllegalArgumentException("Phương thức xử lý tiền thừa không hợp lệ (chấp nhận: KEEP_CREDIT hoặc REFUND).");
+        }
+        HotelDomainUtils.validateBookingHorizon(newCheckIn);
+        if ("REFUND".equals(overpaymentAction)) {
+            HotelDomainUtils.validateBankDetails(
+                    request.getBankName(), request.getBankAccountNo(), request.getBankAccountName(), false);
+        }
+
         String sagaId = HotelDomainUtils.generateUniqueId("SAGA-", bookingSagaRepository::existsById);
         BookingSaga saga = BookingSaga.builder()
                 .id(sagaId)
@@ -147,17 +160,6 @@ public class BookingRescheduleSagaHandler {
         double paidAmount = booking.getPaidAmount() != null ? Math.max(0.0, booking.getPaidAmount()) : 0.0;
 
         double overpaid = 0.0;
-        String overpaymentAction = !HotelDomainUtils.isBlank(request.getOverpaymentAction())
-                ? request.getOverpaymentAction().trim().toUpperCase()
-                : "KEEP_CREDIT";
-        if (!"KEEP_CREDIT".equals(overpaymentAction) && !"REFUND".equals(overpaymentAction)) {
-            throw new IllegalArgumentException("Phương thức xử lý tiền thừa không hợp lệ (chấp nhận: KEEP_CREDIT hoặc REFUND).");
-        }
-        HotelDomainUtils.validateBookingHorizon(newCheckIn);
-        if ("REFUND".equals(overpaymentAction)) {
-            HotelDomainUtils.validateBankDetails(
-                    request.getBankName(), request.getBankAccountNo(), request.getBankAccountName(), false);
-        }
 
         booking.setPreviousCheckIn(oldCheckInStr);
         booking.setPreviousCheckOut(oldCheckOutStr);
@@ -187,33 +189,58 @@ public class BookingRescheduleSagaHandler {
             booking.setRemainingAmount(Math.max(0.0, newTotal - paidAmount));
         }
 
-        Booking saved = bookingRepository.save(booking);
+        RefundRequest createdRefund = null;
+        if (overpaid > 0.0 && "REFUND".equals(overpaymentAction)) {
+            try {
+                createdRefund = refundManagementService.createRefundRequest(
+                        booking,
+                        "RESCHEDULE_OVERPAYMENT",
+                        cancellationPolicyService.resolvePolicyCode(booking),
+                        paidAmount,
+                        0.0,
+                        overpaid,
+                        false,
+                        null,
+                        request.getBankName(),
+                        request.getBankAccountNo(),
+                        request.getBankAccountName(),
+                        !HotelDomainUtils.isBlank(request.getNote())
+                                ? request.getNote()
+                                : "Hoàn chênh lệch do đổi lịch lưu trú ngắn hơn",
+                        actor
+                );
+                sagaEventPublisher.recordStep(saga, "CREATE_OVERPAYMENT_REFUND", "FORWARD", "COMPLETED",
+                        "Đã tạo yêu cầu hoàn chênh lệch " + HotelDomainUtils.formatVnd(overpaid));
+            } catch (Exception ex) {
+                sagaEventPublisher.recordStep(saga, "CREATE_OVERPAYMENT_REFUND", "FORWARD", "FAILED", ex.getMessage());
+                saga.setStatus("FAILED");
+                saga.setFailureReason(ex.getMessage());
+                saga.setUpdatedAt(Instant.now());
+                bookingSagaRepository.save(saga);
+                throw ex;
+            }
+        }
+
+        Booking saved;
+        try {
+            saved = bookingRepository.save(booking);
+        } catch (Exception ex) {
+            if (createdRefund != null) {
+                refundManagementService.compensateRollbackRefundRequest(
+                        createdRefund.getId(), "Rollback do lỗi cập nhật đơn khi đổi lịch");
+                sagaEventPublisher.recordStep(saga, "CREATE_OVERPAYMENT_REFUND", "COMPENSATE", "COMPENSATED",
+                        "Đã thu hồi yêu cầu hoàn tiền " + createdRefund.getId() + " do lỗi lưu đơn đổi lịch");
+            }
+            saga.setStatus("COMPENSATED");
+            saga.setFailureReason(ex.getMessage());
+            saga.setUpdatedAt(Instant.now());
+            bookingSagaRepository.save(saga);
+            throw ex;
+        }
         sagaEventPublisher.recordStep(saga, "UPDATE_BOOKING_DATES", "FORWARD", "COMPLETED",
                 "Đổi lịch " + oldCheckInStr + " → " + oldCheckOutStr
                         + " sang " + saved.getCheckIn() + " → " + saved.getCheckOut()
                         + " · Tổng mới: " + HotelDomainUtils.formatVnd(newTotal));
-
-        if (overpaid > 0.0 && "REFUND".equals(overpaymentAction)) {
-            refundManagementService.createRefundRequest(
-                    saved,
-                    "RESCHEDULE_OVERPAYMENT",
-                    cancellationPolicyService.resolvePolicyCode(saved),
-                    paidAmount,
-                    0.0,
-                    overpaid,
-                    false,
-                    null,
-                    request.getBankName(),
-                    request.getBankAccountNo(),
-                    request.getBankAccountName(),
-                    !HotelDomainUtils.isBlank(request.getNote())
-                            ? request.getNote()
-                            : "Hoàn chênh lệch do đổi lịch lưu trú ngắn hơn",
-                    actor
-            );
-            sagaEventPublisher.recordStep(saga, "CREATE_OVERPAYMENT_REFUND", "FORWARD", "COMPLETED",
-                    "Đã tạo yêu cầu hoàn chênh lệch " + HotelDomainUtils.formatVnd(overpaid));
-        }
 
         if (oldRoomId != null) {
             roomAvailabilityService.recomputeTodayRoomStatus(oldRoomId);
