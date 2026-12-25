@@ -90,7 +90,7 @@ class BookingLifecycleAndRefundUnitTest {
         commandService = new BookingCommandService(bookingRepository);
         refundService = new RefundManagementService(
                 refundRequestRepository, bookingRepository, transactionRepository,
-                userRepository, realtimeNotificationService, auditLogService);
+                userRepository, realtimeNotificationService, auditLogService, org.mockito.Mockito.mock(org.springframework.data.mongodb.core.MongoTemplate.class));
         cancelHandler = new BookingCancellationSagaHandler(
                 bookingRepository, bookingSagaRepository, roomRepository, policyService,
                 refundService, paymentSagaService, inventoryLockService,
@@ -119,7 +119,8 @@ class BookingLifecycleAndRefundUnitTest {
         lenient().when(bookingRepository.save(any(Booking.class))).thenAnswer(inv -> inv.getArgument(0));
         lenient().when(bookingSagaRepository.save(any(BookingSaga.class))).thenAnswer(inv -> inv.getArgument(0));
         lenient().when(refundRequestRepository.save(any(RefundRequest.class))).thenAnswer(inv -> inv.getArgument(0));
-        lenient().when(transactionRepository.save(any(Transaction.class))).thenAnswer(inv -> inv.getArgument(0));
+        lenient().when(refundRequestRepository.insert(any(RefundRequest.class))).thenAnswer(inv -> inv.getArgument(0));
+        lenient().when(transactionRepository.insert(any(Transaction.class))).thenAnswer(inv -> inv.getArgument(0));
         lenient().when(roomRepository.findById("R-101")).thenReturn(Optional.of(deluxeRoom));
         lenient().when(userRepository.findById(any())).thenReturn(Optional.empty());
     }
@@ -138,6 +139,15 @@ class BookingLifecycleAndRefundUnitTest {
                 .reason("Đổi kế hoạch công tác").resolution("REFUND")
                 .bankName("MB Bank").bankAccountNo("0123456789").bankAccountName("NGUYEN VAN A").build();
 
+        when(refundRequestRepository.insert(any(RefundRequest.class)))
+                .thenThrow(new IllegalStateException("Database unavailable"))
+                .thenAnswer(inv -> inv.getArgument(0));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> cancelHandler.cancelBookingWithPolicySaga("BK-CXL-1", req, guestPrincipal, false));
+        assertThat(booking.getStatus()).isEqualTo("Chờ check-in");
+        verify(bookingRepository, never()).save(any());
+        verify(inventoryLockService, never()).releaseRoomNights("BK-CXL-1");
+
         Booking result = cancelHandler.cancelBookingWithPolicySaga("BK-CXL-1", req, guestPrincipal, false);
 
         assertThat(result.getStatus()).isEqualTo("Đã hủy");
@@ -147,7 +157,7 @@ class BookingLifecycleAndRefundUnitTest {
         verify(inventoryLockService).releaseRoomNights("BK-CXL-1");
 
         ArgumentCaptor<RefundRequest> rfCap = ArgumentCaptor.forClass(RefundRequest.class);
-        verify(refundRequestRepository).save(rfCap.capture());
+        verify(refundRequestRepository, org.mockito.Mockito.times(2)).insert(rfCap.capture());
         assertThat(rfCap.getValue().getRefundableAmount()).isEqualTo(2_000_000.0);
         assertThat(rfCap.getValue().getBankAccountNo()).isEqualTo("0123456789");
     }
@@ -269,8 +279,10 @@ class BookingLifecycleAndRefundUnitTest {
         assertThat(completed.getBankTransferRef()).isEqualTo("UNC-20261221-88");
         assertThat(booking.getRefundStatus()).isEqualTo("COMPLETED");
 
+        assertThat(refundService.completeRefund("RF-100", null, cashierPrincipal)).isSameAs(completed);
+
         ArgumentCaptor<Transaction> txCap = ArgumentCaptor.forClass(Transaction.class);
-        verify(transactionRepository).save(txCap.capture());
+        verify(transactionRepository).insert(txCap.capture());
         Transaction outflow = txCap.getValue();
         assertThat(outflow.getDirection()).isEqualTo("OUT");
         assertThat(outflow.getCategory()).isEqualTo("REFUND");

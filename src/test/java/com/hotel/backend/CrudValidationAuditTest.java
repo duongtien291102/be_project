@@ -210,6 +210,32 @@ class CrudValidationAuditTest {
     }
 
     @Test
+    void waitlistNotifiesOnlyWhenEveryNightIsFree() {
+        WaitlistRepository waitlists = mock(WaitlistRepository.class);
+        RoomRepository rooms = mock(RoomRepository.class);
+        RoomAvailabilityService availability = mock(RoomAvailabilityService.class);
+        WaitlistService service = new WaitlistService(waitlists, rooms, mock(UserRepository.class),
+                mock(RealtimeNotificationService.class), availability);
+        LocalDate start = LocalDate.now(RoomAvailabilityService.HOTEL_ZONE).plusDays(1);
+        LocalDate end = start.plusDays(4);
+        WaitlistEntry entry = WaitlistEntry.builder().id("WL-1").roomId("101").userId("U-1")
+                .checkIn(start.toString()).checkOut(end.toString()).status("WAITING").build();
+        when(rooms.findById("101")).thenReturn(Optional.of(Room.builder().id("101").build()));
+        when(waitlists.findByRoomIdAndStatusOrderByCreatedAtAsc("101", "WAITING")).thenReturn(List.of(entry));
+        when(waitlists.save(entry)).thenReturn(entry);
+        when(availability.getRoomCalendar("101", start, end))
+                .thenReturn(com.hotel.backend.dto.RoomCalendarDto.builder()
+                        .bookedDates(List.of(start.plusDays(2).toString())).heldDates(List.of()).build())
+                .thenReturn(com.hotel.backend.dto.RoomCalendarDto.builder()
+                        .bookedDates(List.of()).heldDates(List.of()).build());
+
+        assertTrue(service.notifyNextWaiter("101", start.toString(), start.plusDays(2).toString()).isEmpty());
+        assertEquals("WAITING", entry.getStatus());
+        assertEquals(entry, service.notifyNextWaiter("101", start.plusDays(2).toString(), end.toString()).orElseThrow());
+        assertEquals("NOTIFIED", entry.getStatus());
+    }
+
+    @Test
     void waitlistRejectsPastDateAndDoubleCancel() {
         WaitlistRepository wlRepo = mock(WaitlistRepository.class);
         RoomRepository roomRepo = mock(RoomRepository.class);
@@ -217,7 +243,8 @@ class CrudValidationAuditTest {
                 wlRepo,
                 roomRepo,
                 mock(UserRepository.class),
-                mock(RealtimeNotificationService.class)
+                mock(RealtimeNotificationService.class),
+                mock(RoomAvailabilityService.class)
         );
         UserPrincipal guest = makePrincipal("U-1", "guest", "ROLE_USER");
         when(roomRepo.existsById("101")).thenReturn(true);
@@ -240,7 +267,8 @@ class CrudValidationAuditTest {
                 mock(com.hotel.backend.repositories.TransactionRepository.class),
                 mock(UserRepository.class),
                 mock(RealtimeNotificationService.class),
-                mock(AuditLogService.class)
+                mock(AuditLogService.class),
+                mock(org.springframework.data.mongodb.core.MongoTemplate.class)
         );
         UserPrincipal admin = makePrincipal("ADM-1", "admin", "ROLE_ADMIN");
 

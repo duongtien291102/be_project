@@ -34,6 +34,7 @@ public class WaitlistService {
     private final RoomRepository roomRepository;
     private final UserRepository userRepository;
     private final RealtimeNotificationService realtimeNotificationService;
+    private final RoomAvailabilityService roomAvailabilityService;
 
     public WaitlistEntry registerWaitlist(UserPrincipal principal, String roomId, String checkIn, String checkOut) {
         if (principal == null || principal.getId() == null) {
@@ -127,7 +128,9 @@ public class WaitlistService {
         }
         List<WaitlistEntry> waiters = waitlistRepository.findByRoomIdAndStatusOrderByCreatedAtAsc(roomId, "WAITING");
         for (WaitlistEntry entry : waiters) {
-            if (rangesOverlap(entry.getCheckIn(), entry.getCheckOut(), checkIn, checkOut)) {
+            if (rangesOverlap(entry.getCheckIn(), entry.getCheckOut(), checkIn, checkOut)
+                    && isEntireStayAvailable(entry)
+                    && findBlockingPriorityWaiter(roomId, entry.getCheckIn(), entry.getCheckOut(), null).isEmpty()) {
                 Instant now = Instant.now();
                 entry.setStatus("NOTIFIED");
                 entry.setPriorityExpiresAt(now.plus(PRIORITY_WINDOW_MINUTES, ChronoUnit.MINUTES));
@@ -150,6 +153,21 @@ public class WaitlistService {
             }
         }
         return Optional.empty();
+    }
+
+    private boolean isEntireStayAvailable(WaitlistEntry entry) {
+        LocalDate from = HotelDomainUtils.parseLocalDate(entry.getCheckIn());
+        LocalDate to = HotelDomainUtils.parseLocalDate(entry.getCheckOut());
+        if (from == null || to == null || !to.isAfter(from)
+                || from.isBefore(LocalDate.now(RoomAvailabilityService.HOTEL_ZONE))) {
+            return false;
+        }
+        String roomId = entry.getRoomId();
+        if (roomRepository.findById(roomId).filter(room -> !"Bảo trì".equalsIgnoreCase(room.getStatus())).isEmpty()) {
+            return false;
+        }
+        var calendar = roomAvailabilityService.getRoomCalendar(roomId, from, to);
+        return calendar.getBookedDates().isEmpty() && calendar.getHeldDates().isEmpty();
     }
 
     public int expireStaleNotifications() {

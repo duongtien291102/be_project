@@ -133,6 +133,8 @@ public class Booking {
     private String refundStatus = "NONE"; // "NONE", "PENDING_APPROVAL", "APPROVED", "COMPLETED", "REJECTED", "CREDIT_HELD"
     @Builder.Default
     private Double creditBalance = 0.0;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private List<String> appliedRefundCredits;
     private Instant noShowAt;
 
     // Loyalty discount snapshot applied server-side when creating the booking

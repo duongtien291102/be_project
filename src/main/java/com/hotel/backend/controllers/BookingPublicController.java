@@ -277,15 +277,20 @@ public class BookingPublicController {
         if (isStaff && minibar != null) {
             double baseTotal = Math.max(0.0, oldTotal - oldMinibar);
             recomputedTotal = baseTotal + minibar;
-            booking.setMinibar(minibar);
-            booking.setTotalAmount(recomputedTotal);
-            bookingRepository.save(booking);
         }
         // Recalculate payment amounts strictly server-side from persisted booking and confirmed transactions
         double confirmedTxPaid = transactionManagementService.calculateConfirmedTransactionsPaid(id);
         double existingPaid = booking.getPaidAmount() != null ? Math.max(0.0, booking.getPaidAmount()) : 0.0;
         double serverPaid = Math.min(recomputedTotal, Math.max(existingPaid, confirmedTxPaid));
         double serverRemaining = Math.max(0.0, recomputedTotal - serverPaid);
+        if (STATUS_COMPLETED.equals(target) && serverRemaining > 0.0) {
+            throw new IllegalStateException("Chưa thu đủ tiền để hoàn tất trả phòng.");
+        }
+        if (isStaff && minibar != null) {
+            booking.setMinibar(minibar);
+            booking.setTotalAmount(recomputedTotal);
+            bookingRepository.save(booking);
+        }
         return bookingSagaOrchestrator.transitionBookingStatus(id, target, serverPaid, serverRemaining, isStaff);
     }
 

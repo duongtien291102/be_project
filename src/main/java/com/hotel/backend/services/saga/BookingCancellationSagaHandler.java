@@ -53,6 +53,11 @@ public class BookingCancellationSagaHandler {
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy đơn đặt phòng với mã: " + bookingId));
 
         String currentStatus = booking.getStatus();
+        if ("Đã hủy".equals(currentStatus) && booking.getCancelledAt() != null) {
+            inventoryLockService.releaseRoomNights(bookingId);
+            roomAvailabilityService.recomputeTodayRoomStatus(booking.getRoomId());
+            return booking;
+        }
         if (TERMINAL_STATUSES.contains(currentStatus)) {
             throw new IllegalStateException(
                     "Đơn đặt phòng đang ở trạng thái kết thúc '" + currentStatus + "', không thể hủy.");
@@ -132,6 +137,34 @@ public class BookingCancellationSagaHandler {
                         + " · Hoàn: " + HotelDomainUtils.formatVnd(refundable)
                         + (overrideApplied ? " (Override: " + overrideReason + ")" : ""));
 
+        var preparedRefund = refundManagementService.findPreparedCancellationRefund(bookingId).orElse(null);
+        if (preparedRefund == null && refundable > 0.0 && !"KEEP_CREDIT".equals(resolution)) {
+            preparedRefund = refundManagementService.createRefundRequest(
+                    booking,
+                    "CANCELLATION",
+                    preview.getPolicyCode(),
+                    paidAmount,
+                    penalty,
+                    refundable,
+                    overrideApplied,
+                    overrideReason,
+                    request != null ? request.getBankName() : null,
+                    request != null ? request.getBankAccountNo() : null,
+                    request != null ? request.getBankAccountName() : null,
+                    cancelReason,
+                    actor
+            );
+            sagaEventPublisher.recordStep(saga, "CREATE_REFUND_REQUEST", "FORWARD", "COMPLETED",
+                    "Đã tạo yêu cầu hoàn tiền " + HotelDomainUtils.formatVnd(refundable) + " chờ duyệt");
+        }
+
+        if (preparedRefund != null) {
+            penalty = preparedRefund.getPenaltyAmount();
+            refundable = preparedRefund.getRefundableAmount();
+            cancelReason = preparedRefund.getRequestNote();
+            resolution = "REFUND";
+        }
+
         int cancelledTxs = paymentSagaService.compensateCancelPendingTransactions(bookingId);
         sagaEventPublisher.recordStep(saga, "COMPENSATE_PAYMENT", "COMPENSATE", "COMPENSATED",
                 "Đã hủy " + cancelledTxs + " giao dịch chờ xác nhận");
@@ -157,26 +190,6 @@ public class BookingCancellationSagaHandler {
         Booking saved = bookingRepository.save(booking);
         sagaEventPublisher.recordStep(saga, "CANCEL_BOOKING_RECORD", "COMPENSATE", "COMPENSATED",
                 "Chuyển đơn sang 'Đã hủy' (refundStatus=" + saved.getRefundStatus() + ")");
-
-        if (refundable > 0.0 && !"KEEP_CREDIT".equals(resolution)) {
-            refundManagementService.createRefundRequest(
-                    saved,
-                    "CANCELLATION",
-                    preview.getPolicyCode(),
-                    paidAmount,
-                    penalty,
-                    refundable,
-                    overrideApplied,
-                    overrideReason,
-                    request != null ? request.getBankName() : null,
-                    request != null ? request.getBankAccountNo() : null,
-                    request != null ? request.getBankAccountName() : null,
-                    cancelReason,
-                    actor
-            );
-            sagaEventPublisher.recordStep(saga, "CREATE_REFUND_REQUEST", "FORWARD", "COMPLETED",
-                    "Đã tạo yêu cầu hoàn tiền " + HotelDomainUtils.formatVnd(refundable) + " chờ duyệt");
-        }
 
         inventoryLockService.releaseRoomNights(bookingId);
         sagaEventPublisher.recordStep(saga, "RELEASE_LOCKS", "COMPENSATE", "COMPENSATED",

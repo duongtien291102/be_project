@@ -172,6 +172,11 @@ public class BookingModificationSagaHandler {
         }
 
         if ("Đã hoàn thành".equals(status)) {
+            double verifiedPaid = paidAmount != null ? paidAmount
+                    : (booking.getPaidAmount() != null ? booking.getPaidAmount() : 0.0);
+            if (!Double.isFinite(verifiedPaid) || verifiedPaid < total) {
+                throw new IllegalStateException("Chưa thu đủ tiền để hoàn tất trả phòng.");
+            }
             booking.setStatus("Đã hoàn thành");
             booking.setHoldExpiresAt(null);
             booking.setPaidAmount(total);

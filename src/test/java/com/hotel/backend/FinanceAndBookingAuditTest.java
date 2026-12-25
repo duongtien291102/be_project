@@ -8,12 +8,14 @@ import com.hotel.backend.models.Booking;
 import com.hotel.backend.models.BookingSaga;
 import com.hotel.backend.models.HoldAttempt;
 import com.hotel.backend.models.Room;
+import com.hotel.backend.models.RefundRequest;
 import com.hotel.backend.models.RoomNightLock;
 import com.hotel.backend.models.Transaction;
 import com.hotel.backend.models.User;
 import com.hotel.backend.repositories.RoomRepository;
 import com.hotel.backend.repositories.UserRepository;
 import com.hotel.backend.services.TrustScoreService;
+import com.hotel.backend.services.RefundManagementService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -68,6 +70,9 @@ class FinanceAndBookingAuditTest {
     @Autowired
     private TrustScoreService trustScoreService;
 
+    @Autowired
+    private RefundManagementService refundManagementService;
+
     private MockMvc mockMvc;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final Set<String> trackedBookingIds = new HashSet<>();
@@ -103,6 +108,7 @@ class FinanceAndBookingAuditTest {
 
         if (!allBookingIds.isEmpty()) {
             mongoTemplate.remove(Query.query(Criteria.where("bookingId").in(allBookingIds)), Transaction.class);
+            mongoTemplate.remove(Query.query(Criteria.where("bookingId").in(allBookingIds)), RefundRequest.class);
             mongoTemplate.remove(Query.query(Criteria.where("bookingId").in(allBookingIds)), RoomNightLock.class);
             mongoTemplate.remove(Query.query(Criteria.where("bookingId").in(allBookingIds)), BookingSaga.class);
             mongoTemplate.remove(Query.query(Criteria.where("bookingId").in(allBookingIds)), HoldAttempt.class);
@@ -134,6 +140,37 @@ class FinanceAndBookingAuditTest {
                 .map(SimpleGrantedAuthority::new)
                 .toList();
         return new UserPrincipal(id, username, "encoded", username + "@test.local", "Test " + username, true, authList);
+    }
+
+    @Test
+    void concurrentPayoutAndRetryOnlyRecordOneOutflow() throws Exception {
+        String bookingId = TEST_BOOKING_PREFIX + "REFUND";
+        trackedBookingIds.add(bookingId);
+        String refundId = "RF-" + bookingId;
+        mongoTemplate.insert(Booking.builder().id(bookingId).status("Đã hủy").build());
+        mongoTemplate.insert(RefundRequest.builder().id(refundId).bookingId(bookingId)
+                .reasonType("CANCELLATION").status("APPROVED").refundableAmount(750_000.0).build());
+
+        UserPrincipal cashier = buildPrincipal("TEST-CASHIER", "test_cashier", "ROLE_CASHIER");
+        var start = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.Callable<String> payout = () -> {
+            start.await();
+            try {
+                return refundManagementService.completeRefund(refundId, null, cashier).getStatus();
+            } catch (IllegalStateException ex) {
+                return "CONFLICT";
+            }
+        };
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(payout);
+            var second = workers.submit(payout);
+            start.countDown();
+            assertThat(List.of(first.get(), second.get())).contains("COMPLETED");
+        }
+        assertThat(refundManagementService.completeRefund(refundId, null, cashier).getStatus())
+                .isEqualTo("COMPLETED");
+        assertThat(mongoTemplate.find(Query.query(Criteria.where("refundRequestId").is(refundId)), Transaction.class))
+                .singleElement().satisfies(tx -> assertThat(tx.getAmount()).isEqualTo(750_000.0));
     }
 
     @Test
@@ -491,6 +528,12 @@ class FinanceAndBookingAuditTest {
         assertThat(afterSvcBooking).isNotNull();
         assertThat(afterSvcBooking.getPaidAmount()).isZero();
         assertThat(afterSvcBooking.getRemainingAmount()).isEqualTo(2_000_000.0);
+
+        mockMvc.perform(put("/api/public/bookings/{id}/status", bookingId)
+                        .param("status", "Đã hoàn thành")
+                        .with(user(sysAdmin)))
+                .andExpect(status().isConflict());
+        assertThat(mongoTemplate.findById(bookingId, Booking.class).getStatus()).isEqualTo("Đã check-in");
 
         // Settle room and checkout
         String settleTxId = TEST_TX_PREFIX + "ROOM-" + UUID.randomUUID().toString().substring(0, 6).toUpperCase();
