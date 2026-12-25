@@ -141,7 +141,9 @@ public class BookingPublicController {
             Double effectiveMinibar = minibar != null ? minibar : (body != null ? body.getMinibar() : null);
             validateMinibar(effectiveMinibar, isStaff);
 
-            Booking updated = applyStatusUpdate(booking, id, normalizedStatus, effectiveMinibar, isStaff);
+            Booking updated = STATUS_CANCELLED.equals(normalizedStatus)
+                    ? bookingSagaOrchestrator.cancelBookingWithPolicySaga(id, null, currentUser, isStaff)
+                    : applyStatusUpdate(booking, id, normalizedStatus, effectiveMinibar, isStaff);
             String minibarSuffix = (effectiveMinibar != null && effectiveMinibar > 0)
                     ? " · Minibar: " + HotelDomainUtils.formatVnd(effectiveMinibar)
                     : "";
@@ -178,8 +180,13 @@ public class BookingPublicController {
     public ResponseEntity<ApiResponse<Void>> deleteBooking(@PathVariable String id) {
         Booking existing = bookingRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy đơn đặt phòng cần xóa."));
-        if (STATUS_CHECKED_IN.equals(existing.getStatus())) {
-            throw new IllegalStateException("Không thể xóa đơn đặt phòng đang có khách lưu trú (Đã check-in).");
+        if (!STATUS_CANCELLED.equals(existing.getStatus()) && !STATUS_EXPIRED.equals(existing.getStatus())) {
+            throw new IllegalStateException("Chỉ có thể xóa đơn đã hủy hoặc hết hạn giữ chỗ.");
+        }
+        if ((existing.getPaidAmount() != null && existing.getPaidAmount() > 0)
+                || (existing.getRefundAmount() != null && existing.getRefundAmount() > 0)
+                || transactionManagementService.calculateConfirmedTransactionsPaid(id) > 0) {
+            throw new IllegalStateException("Không thể xóa đơn có lịch sử thanh toán hoặc hoàn tiền.");
         }
         String roomId = existing.getRoomId();
         bookingRepository.deleteById(id);
@@ -268,9 +275,6 @@ public class BookingPublicController {
     }
 
     private Booking applyStatusUpdate(Booking booking, String id, String target, Double minibar, boolean isStaff) {
-        if (STATUS_CANCELLED.equals(target)) {
-            return bookingSagaOrchestrator.transitionBookingStatus(id, target, null, null, isStaff);
-        }
         double oldMinibar = booking.getMinibar() != null ? Math.max(0.0, booking.getMinibar()) : 0.0;
         double oldTotal = booking.getTotalAmount() != null ? Math.max(0.0, booking.getTotalAmount()) : 0.0;
         double recomputedTotal = oldTotal;

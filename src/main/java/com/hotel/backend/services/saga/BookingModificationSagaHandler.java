@@ -151,7 +151,7 @@ public class BookingModificationSagaHandler {
         }
 
         if ("Đã hủy".equals(status)) {
-            return cancelBookingWithSaga(bookingId, "Hủy đơn đặt phòng", false);
+            throw new IllegalStateException("Hãy hủy đơn theo chính sách hoàn tiền.");
         }
 
         double total = booking.getTotalAmount() != null ? booking.getTotalAmount() : 0.0;
