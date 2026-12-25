@@ -46,6 +46,8 @@ public class MongoIndexInitializer implements CommandLineRunner {
     @Override
     public void run(String... args) {
         ensureIndexes();
+        mongoTemplate.updateMulti(Query.query(Criteria.where("version").isNull()),
+                new org.springframework.data.mongodb.core.query.Update().set("version", 0L), RefundRequest.class);
         backfillActiveBookingLocks();
         roomAvailabilityService.recomputeAllTodayRoomStatuses(false);
         try {

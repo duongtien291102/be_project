@@ -131,7 +131,8 @@ class BookingLifecycleAndRefundUnitTest {
         lenient().when(bookingRepository.save(any(Booking.class))).thenAnswer(inv -> inv.getArgument(0));
         lenient().when(bookingSagaRepository.save(any(BookingSaga.class))).thenAnswer(inv -> inv.getArgument(0));
         lenient().when(refundRequestRepository.save(any(RefundRequest.class))).thenAnswer(inv -> inv.getArgument(0));
-        lenient().when(transactionRepository.save(any(Transaction.class))).thenAnswer(inv -> inv.getArgument(0));
+        lenient().when(refundRequestRepository.insert(any(RefundRequest.class))).thenAnswer(inv -> inv.getArgument(0));
+        lenient().when(transactionRepository.insert(any(Transaction.class))).thenAnswer(inv -> inv.getArgument(0));
         lenient().when(roomRepository.findById("R-101")).thenReturn(Optional.of(deluxeRoom));
         lenient().when(userRepository.findById(any())).thenReturn(Optional.empty());
     }
@@ -150,6 +151,15 @@ class BookingLifecycleAndRefundUnitTest {
                 .reason("Đổi kế hoạch công tác").resolution("REFUND")
                 .bankName("MB Bank").bankAccountNo("0123456789").bankAccountName("NGUYEN VAN A").build();
 
+        when(refundRequestRepository.insert(any(RefundRequest.class)))
+                .thenThrow(new IllegalStateException("Database unavailable"))
+                .thenAnswer(inv -> inv.getArgument(0));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> cancelHandler.cancelBookingWithPolicySaga("BK-CXL-1", req, guestPrincipal, false));
+        assertThat(booking.getStatus()).isEqualTo("Chờ check-in");
+        verify(bookingRepository, never()).save(any());
+        verify(inventoryLockService, never()).releaseRoomNights("BK-CXL-1");
+
         Booking result = cancelHandler.cancelBookingWithPolicySaga("BK-CXL-1", req, guestPrincipal, false);
 
         assertThat(result.getStatus()).isEqualTo("Đã hủy");
@@ -159,7 +169,7 @@ class BookingLifecycleAndRefundUnitTest {
         verify(inventoryLockService).releaseRoomNights("BK-CXL-1");
 
         ArgumentCaptor<RefundRequest> rfCap = ArgumentCaptor.forClass(RefundRequest.class);
-        verify(refundRequestRepository).save(rfCap.capture());
+        verify(refundRequestRepository, org.mockito.Mockito.times(2)).insert(rfCap.capture());
         assertThat(rfCap.getValue().getRefundableAmount()).isEqualTo(2_000_000.0);
         assertThat(rfCap.getValue().getBankAccountNo()).isEqualTo("0123456789");
     }
@@ -270,9 +280,6 @@ class BookingLifecycleAndRefundUnitTest {
         assertThat(approved.isOverrideApplied()).isTrue();
         assertThat(booking.getRefundStatus()).isEqualTo("APPROVED");
 
-        when(mongoTemplate.findAndModify(
-                any(Query.class), any(Update.class), any(FindAndModifyOptions.class), eq(RefundRequest.class)))
-                .thenReturn(rf);
         RefundRequest completed = refundService.completeRefund("RF-100",
                 RefundActionRequest.builder()
                         .refundMethod("VietQR")
@@ -284,8 +291,10 @@ class BookingLifecycleAndRefundUnitTest {
         assertThat(completed.getBankTransferRef()).isEqualTo("UNC-20261221-88");
         assertThat(booking.getRefundStatus()).isEqualTo("COMPLETED");
 
+        assertThat(refundService.completeRefund("RF-100", null, cashierPrincipal)).isSameAs(completed);
+
         ArgumentCaptor<Transaction> txCap = ArgumentCaptor.forClass(Transaction.class);
-        verify(transactionRepository).save(txCap.capture());
+        verify(transactionRepository).insert(txCap.capture());
         Transaction outflow = txCap.getValue();
         assertThat(outflow.getDirection()).isEqualTo("OUT");
         assertThat(outflow.getCategory()).isEqualTo("REFUND");
@@ -303,7 +312,7 @@ class BookingLifecycleAndRefundUnitTest {
                 .totalAmount(4_000_000.0).paidAmount(2_000_000.0).remainingAmount(2_000_000.0)
                 .status("Chờ check-in").cancellationPolicyCode("FLEXIBLE_72H").build();
         when(bookingRepository.findById("BK-CXL-FAIL-1")).thenReturn(Optional.of(booking));
-        when(refundRequestRepository.save(any(RefundRequest.class)))
+        when(refundRequestRepository.insert(any(RefundRequest.class)))
                 .thenThrow(new RuntimeException("Mongo write failure"));
 
         CancelBookingRequest req = CancelBookingRequest.builder()
@@ -328,8 +337,12 @@ class BookingLifecycleAndRefundUnitTest {
                 .status("Chờ check-in").cancellationPolicyCode("FLEXIBLE_72H").build();
         when(bookingRepository.findById("BK-CXL-FAIL-2")).thenReturn(Optional.of(booking));
 
-        ArgumentCaptor<RefundRequest> createdCap = ArgumentCaptor.forClass(RefundRequest.class);
-        when(refundRequestRepository.save(createdCap.capture())).thenAnswer(inv -> inv.getArgument(0));
+        java.util.concurrent.atomic.AtomicReference<RefundRequest> createdRef = new java.util.concurrent.atomic.AtomicReference<>();
+        when(refundRequestRepository.insert(any(RefundRequest.class))).thenAnswer(inv -> {
+            RefundRequest r = inv.getArgument(0);
+            createdRef.set(r);
+            return r;
+        });
         when(bookingRepository.save(any(Booking.class)))
                 .thenThrow(new RuntimeException("Booking save failure"));
 
@@ -339,7 +352,7 @@ class BookingLifecycleAndRefundUnitTest {
 
         lenient().when(refundRequestRepository.findById(any()))
                 .thenAnswer(inv -> {
-                    RefundRequest created = createdCap.getValue();
+                    RefundRequest created = createdRef.get();
                     return created != null && created.getId().equals(inv.getArgument(0))
                             ? Optional.of(created)
                             : Optional.empty();
@@ -349,7 +362,7 @@ class BookingLifecycleAndRefundUnitTest {
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("Booking save failure");
 
-        verify(refundRequestRepository).deleteById(createdCap.getValue().getId());
+        verify(refundRequestRepository).deleteById(createdRef.get().getId());
         verify(inventoryLockService, never()).releaseRoomNights("BK-CXL-FAIL-2");
     }
 
@@ -360,18 +373,17 @@ class BookingLifecycleAndRefundUnitTest {
                 .originalPaidAmount(2_000_000.0).penaltyAmount(0.0).refundableAmount(2_000_000.0)
                 .status("APPROVED").refundMethod("VietQR").build();
         when(refundRequestRepository.findById("RF-DUP-1")).thenReturn(Optional.of(rf));
-        when(mongoTemplate.findAndModify(
-                any(Query.class), any(Update.class), any(FindAndModifyOptions.class), eq(RefundRequest.class)))
-                .thenReturn(null);
+        when(refundRequestRepository.save(any(RefundRequest.class)))
+                .thenThrow(new org.springframework.dao.OptimisticLockingFailureException("stale version"));
 
         assertThatThrownBy(() -> refundService.completeRefund(
                 "RF-DUP-1",
                 RefundActionRequest.builder().refundMethod("VietQR").build(),
                 cashierPrincipal))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("đang được nhân viên khác xử lý");
+                .hasMessageContaining("vừa được cập nhật");
 
-        verify(transactionRepository, never()).save(any(Transaction.class));
+        verify(transactionRepository, never()).insert(any(Transaction.class));
     }
 
     @Test

@@ -18,6 +18,10 @@ public class RefundRequest {
     @Id
     private String id; // e.g. "RF-A1B2C3D4"
 
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @org.springframework.data.annotation.Version
+    private Long version;
+
     private String bookingId;
     private String userId;
     private String customerName;

@@ -151,7 +151,7 @@ public class BookingModificationSagaHandler {
         }
 
         if ("Đã hủy".equals(status)) {
-            return cancelBookingWithSaga(bookingId, "Hủy đơn đặt phòng", false);
+            throw new IllegalStateException("Hãy hủy đơn theo chính sách hoàn tiền.");
         }
 
         double total = booking.getTotalAmount() != null ? booking.getTotalAmount() : 0.0;
@@ -172,11 +172,12 @@ public class BookingModificationSagaHandler {
         }
 
         if ("Đã hoàn thành".equals(status)) {
-            double effectivePaid = paidAmount != null
-                    ? Math.min(Math.max(0.0, paidAmount), total)
-                    : Math.min(Math.max(0.0, booking.getPaidAmount() != null ? booking.getPaidAmount() : 0.0), total);
+            double rawPaid = paidAmount != null
+                    ? paidAmount
+                    : (booking.getPaidAmount() != null ? booking.getPaidAmount() : 0.0);
+            double effectivePaid = Double.isFinite(rawPaid) ? Math.min(Math.max(0.0, rawPaid), total) : 0.0;
             double effectiveRemaining = Math.max(0.0, total - effectivePaid);
-            if (effectiveRemaining > 0.01) {
+            if (!Double.isFinite(rawPaid) || effectiveRemaining > 0.01) {
                 throw new IllegalStateException(
                         "Không thể hoàn tất trả phòng khi đơn vẫn còn số dư chưa thanh toán ("
                                 + HotelDomainUtils.formatVnd(effectiveRemaining)

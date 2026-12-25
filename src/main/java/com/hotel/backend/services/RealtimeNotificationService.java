@@ -1,6 +1,8 @@
 package com.hotel.backend.services;
 
+import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.models.Room;
+import com.hotel.backend.utils.HotelDomainUtils;
 import com.hotel.backend.models.User;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
@@ -24,21 +26,26 @@ public class RealtimeNotificationService {
     private static final int MAX_EMITTERS = 200;
     private static final long SSE_TIMEOUT_MS = 30 * 60 * 1000L;
 
-    private final CopyOnWriteArrayList<SseEmitter> emitters = new CopyOnWriteArrayList<>();
+    private record Subscription(SseEmitter emitter, String id, String username, long tokenVersion) {}
+
+    private final CustomUserDetailsService userDetailsService;
+    private final CopyOnWriteArrayList<Subscription> emitters = new CopyOnWriteArrayList<>();
     private final ScheduledExecutorService heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "sse-heartbeat");
         t.setDaemon(true);
         return t;
     });
 
-    public RealtimeNotificationService() {
+    public RealtimeNotificationService(CustomUserDetailsService userDetailsService) {
+        this.userDetailsService = userDetailsService;
         heartbeatScheduler.scheduleAtFixedRate(this::sendHeartbeat, 25, 25, TimeUnit.SECONDS);
     }
 
     @PreDestroy
     public void shutdown() {
         heartbeatScheduler.shutdownNow();
-        for (SseEmitter emitter : emitters) {
+        for (Subscription subscription : emitters) {
+            SseEmitter emitter = subscription.emitter();
             try {
                 emitter.complete();
             } catch (Exception ignored) {
@@ -47,23 +54,22 @@ public class RealtimeNotificationService {
         emitters.clear();
     }
 
-    public SseEmitter subscribe() {
-        while (emitters.size() >= MAX_EMITTERS) {
-            SseEmitter oldest = emitters.remove(0);
-            try {
-                oldest.complete();
-            } catch (Exception ignored) {
-            }
+    public synchronized SseEmitter subscribe(UserPrincipal user) {
+        if (emitters.size() >= MAX_EMITTERS) {
+            emitters.stream().findFirst().ifPresent(oldest -> {
+                if (emitters.remove(oldest)) oldest.emitter().complete();
+            });
         }
         SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
-        emitters.add(emitter);
+        Subscription subscription = new Subscription(emitter, user.getId(), user.getUsername(), user.getTokenVersion());
+        emitters.add(subscription);
 
-        emitter.onCompletion(() -> emitters.remove(emitter));
+        emitter.onCompletion(() -> emitters.remove(subscription));
         emitter.onTimeout(() -> {
-            emitters.remove(emitter);
+            emitters.remove(subscription);
             emitter.complete();
         });
-        emitter.onError(ex -> emitters.remove(emitter));
+        emitter.onError(ex -> emitters.remove(subscription));
 
         try {
             emitter.send(SseEmitter.event()
@@ -73,7 +79,7 @@ public class RealtimeNotificationService {
                             "timestamp", Instant.now().toString()
                     )));
         } catch (IOException | IllegalStateException ex) {
-            emitters.remove(emitter);
+            emitters.remove(subscription);
             emitter.completeWithError(ex);
         }
 
@@ -89,22 +95,65 @@ public class RealtimeNotificationService {
         eventBody.put("eventId", eventId);
         eventBody.put("type", eventType);
         eventBody.put("timestamp", Instant.now().toString());
-        eventBody.put("data", payload);
+        Map<String, Object> safePayload = new LinkedHashMap<>(payload);
+        safePayload.keySet().removeAll(java.util.Set.of("phone", "customerName", "currentGuest", "email", "fullName"));
+        eventBody.put("data", safePayload);
+        Map<String, UserPrincipal> recipients = new java.util.HashMap<>();
 
-        for (SseEmitter emitter : emitters) {
+        for (Subscription subscription : emitters) {
+            SseEmitter emitter = subscription.emitter();
+            UserPrincipal recipient = recipients.computeIfAbsent(subscription.id(), id -> reloadRecipient(subscription));
+            if (recipient == null || subscription.tokenVersion() != recipient.getTokenVersion()) {
+                emitters.remove(subscription);
+                emitter.complete();
+                continue;
+            }
+            if (!canReceive(eventType, payload, recipient)) continue;
             try {
                 emitter.send(SseEmitter.event()
                         .id(eventId)
                         .name("notification")
                         .data(eventBody));
             } catch (IOException | IllegalStateException ex) {
-                emitters.remove(emitter);
+                emitters.remove(subscription);
                 try {
                     emitter.complete();
                 } catch (Exception ignored) {
                 }
             }
         }
+    }
+
+    private UserPrincipal reloadRecipient(Subscription subscription) {
+        try {
+            UserPrincipal current = (UserPrincipal) userDetailsService.loadUserByUsername(subscription.username());
+            return current.isEnabled() && subscription.id().equals(current.getId()) ? current : null;
+        } catch (RuntimeException ex) {
+            log.debug("Unable to refresh SSE recipient permissions", ex);
+            return null;
+        }
+    }
+
+    static boolean canReceive(String eventType, Map<String, Object> payload, UserPrincipal user) {
+        boolean admin = HotelDomainUtils.hasAnyAuthority(user, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER");
+        return switch (eventType) {
+            case "ROOM_UPDATED", "ROOM_DELETED" -> HotelDomainUtils.hasAnyAuthority(
+                    user, "ROLE_SYSADMIN", "ROLE_ADMIN", "ROLE_MANAGER", "ROLE_RECEPTIONIST", "ROLE_HOUSEKEEPING",
+                    "manage_rooms", "room_cleaning", "room_checkin_checkout", "manage_bookings");
+            case "BOOKING_CREATED", "BOOKING_HELD", "BOOKING_UPDATED", "BOOKING_EXPIRED",
+                    "BOOKING_DELETED", "NO_SHOW_CANDIDATE_REMINDER" -> admin || HotelDomainUtils.hasAnyAuthority(
+                    user, "ROLE_RECEPTIONIST", "manage_bookings", "room_checkin_checkout");
+            case "TRANSACTION_CREATED", "TRANSACTION_CONFIRMED", "PAYMENT_VERIFICATION_REMINDER" ->
+                    admin || HotelDomainUtils.hasAnyAuthority(user, "ROLE_CASHIER", "manage_finances", "view_revenue");
+            case "REFUND_UPDATED" -> admin || HotelDomainUtils.hasAnyAuthority(
+                    user, "ROLE_CASHIER", "approve_refund", "process_refund", "manage_finances");
+            case "CUSTOMER_UPDATED" -> admin || HotelDomainUtils.hasAnyAuthority(user, "view_customers");
+            case "STAFF_UPDATED", "STAFF_DELETED", "ROLES_UPDATED" -> admin || HotelDomainUtils.hasAnyAuthority(
+                    user, "view_staff", "manage_staff", "config_permissions");
+            case "SAGA_COMPENSATED" -> admin || HotelDomainUtils.hasAnyAuthority(user, "config_permissions");
+            case "WAITLIST_SLOT_AVAILABLE" -> user.getId().equals(payload.get("userId"));
+            default -> false;
+        };
     }
 
     public void broadcastRoomUpdated(Room room) {
@@ -135,13 +184,14 @@ public class RealtimeNotificationService {
         if (emitters.isEmpty()) {
             return;
         }
-        for (SseEmitter emitter : emitters) {
+        for (Subscription subscription : emitters) {
+            SseEmitter emitter = subscription.emitter();
             try {
                 emitter.send(SseEmitter.event()
                         .name("ping")
                         .data("keepalive"));
             } catch (IOException | IllegalStateException ex) {
-                emitters.remove(emitter);
+                emitters.remove(subscription);
                 try {
                     emitter.complete();
                 } catch (Exception ignored) {

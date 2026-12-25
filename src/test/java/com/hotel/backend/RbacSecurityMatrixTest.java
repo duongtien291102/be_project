@@ -6,6 +6,7 @@ import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.StaffRequest;
 import com.hotel.backend.models.AuditLog;
 import com.hotel.backend.models.Booking;
+import com.hotel.backend.models.RefundRequest;
 import com.hotel.backend.models.BookingSaga;
 import com.hotel.backend.models.HoldAttempt;
 import com.hotel.backend.models.Room;
@@ -521,12 +522,18 @@ class RbacSecurityMatrixTest {
                         .param("status", "Đã hủy")
                         .with(user(canceller)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.status").value("Đã hủy"));
-
-        mockMvc.perform(delete("/api/public/bookings/{id}", bookingForCancel.getId())
-                        .with(user(canceller)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.success").value(true));
+                .andExpect(jsonPath("$.data.status").value("Đã hủy"))
+                .andExpect(jsonPath("$.data.refundStatus").value("PENDING_APPROVAL"))
+                .andExpect(jsonPath("$.data.refundAmount").value(1_500_000));
+        var refundQuery = Query.query(Criteria.where("bookingId").is(bookingForCancel.getId()));
+        try {
+            assertThat(mongoTemplate.count(refundQuery, RefundRequest.class)).isEqualTo(1);
+            mockMvc.perform(delete("/api/public/bookings/{id}", bookingForCancel.getId())
+                            .with(user(canceller)))
+                    .andExpect(status().isConflict());
+        } finally {
+            mongoTemplate.remove(refundQuery, RefundRequest.class);
+        }
 
         // 5. GET /api/public/sagas allowed for SYSADMIN, ADMIN, MANAGER, config_permissions
         for (UserPrincipal p : List.of(

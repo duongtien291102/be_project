@@ -1,5 +1,6 @@
 package com.hotel.backend.controllers;
 
+import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.ApiResponse;
 import com.hotel.backend.models.AuditLog;
 import com.hotel.backend.models.BookingSaga;
@@ -11,6 +12,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -31,8 +33,9 @@ public class SystemMonitorController {
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'ROLE_RECEPTIONIST', 'ROLE_CASHIER', 'manage_bookings', 'manage_finances', 'room_checkin_checkout')")
     @GetMapping(value = "/notifications/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter streamNotifications() {
-        return realtimeNotificationService.subscribe();
+    public SseEmitter streamNotifications(
+            @AuthenticationPrincipal UserPrincipal user) {
+        return realtimeNotificationService.subscribe(user);
     }
 
     @PreAuthorize("hasAnyAuthority('ROLE_SYSADMIN', 'ROLE_ADMIN', 'ROLE_MANAGER', 'config_permissions')")
