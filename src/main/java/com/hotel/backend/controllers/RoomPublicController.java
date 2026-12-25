@@ -4,6 +4,7 @@ import com.hotel.backend.config.UserPrincipal;
 import com.hotel.backend.dto.ApiResponse;
 import com.hotel.backend.dto.RoomAvailabilityDto;
 import com.hotel.backend.dto.RoomCalendarDto;
+import com.hotel.backend.dto.RoomCleaningStatusRequest;
 import com.hotel.backend.models.Room;
 import com.hotel.backend.services.RoomManagementService;
 import jakarta.validation.Valid;
@@ -71,9 +72,12 @@ public class RoomPublicController {
     public ResponseEntity<ApiResponse<Room>> updateRoomCleaningStatus(
             @PathVariable String id,
             @RequestParam(required = false) String status,
-            @RequestBody(required = false) Map<String, String> body,
+            @Valid @RequestBody(required = false) RoomCleaningStatusRequest body,
             @AuthenticationPrincipal UserPrincipal currentUser) {
-        return roomManagementService.updateRoomCleaningStatus(id, status, body, currentUser)
+        Map<String, String> bodyMap = body != null && body.getStatus() != null
+                ? Map.of("status", body.getStatus())
+                : null;
+        return roomManagementService.updateRoomCleaningStatus(id, status, bodyMap, currentUser)
                 .map(saved -> ResponseEntity.ok(ApiResponse.ok("Cập nhật trạng thái dọn phòng thành công", saved)))
                 .orElse(ResponseEntity.notFound().build());
     }

@@ -360,6 +360,9 @@ public final class HotelDomainUtils {
             if (dob != null && cccdDate.isBefore(dob)) {
                 throw new IllegalArgumentException("Ngày cấp CCCD không được sớm hơn ngày sinh.");
             }
+            if (dob != null && Period.between(dob, cccdDate).getYears() < 14) {
+                throw new IllegalArgumentException("Ngày cấp CCCD không hợp lệ (phải đủ 14 tuổi tại thời điểm cấp).");
+            }
         }
     }
 

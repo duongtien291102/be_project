@@ -97,6 +97,8 @@ class CrudValidationAuditTest {
         assertThrows(IllegalArgumentException.class, () -> HotelDomainUtils.validateDobAndCccdDate(tomorrow, null));
         assertThrows(IllegalArgumentException.class, () -> HotelDomainUtils.validateDobAndCccdDate("2020-01-01", null));
         assertThrows(IllegalArgumentException.class, () -> HotelDomainUtils.validateDobAndCccdDate("1995-05-10", "1990-01-01"));
+        assertThrows(IllegalArgumentException.class, () -> HotelDomainUtils.validateDobAndCccdDate("1995-05-10", "2005-05-10"));
+        assertDoesNotThrow(() -> HotelDomainUtils.validateDobAndCccdDate("1995-05-10", "2009-05-10"));
         assertDoesNotThrow(() -> HotelDomainUtils.validateDobAndCccdDate("1995-05-10", "2021-05-10"));
 
         assertThrows(IllegalArgumentException.class, () -> HotelDomainUtils.validateImagePayload("data:image/svg+xml;base64,PHN2Zz4=", 3000000, false, "Ảnh"));
